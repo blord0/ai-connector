@@ -50,3 +50,5 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 </details>
 
 To build it yourself, run `./gradlew build` and the jar will be in `build/libs`
+
+Licensed under [GPL v3](LICENSE)
