@@ -1,0 +1,52 @@
+# AI Connector
+Hello, I wanted an AI to be able to mess with Minecraft servers that aren't on my PC. This is a Paper plugin that opens a port, so an AI can run commands and read chat on any server. I made it for claude with a skill called `mc-attach`, but any AI should work if it has something that can send the [requests](#requests) below
+
+It's made for Paper 26.3 and needs Java 25. Other versions aren't tested
+
+To set it up, put the jar in `plugins` and start the server. Then type `aiconnector add <name>` in the server console, which makes a `<name>.json` and tells you where it is. Move that to the PC the AI runs on (privately) and delete it from the server. With `mc-attach` you then use it with `python -I mc.py <server> init --connection <name>.json`. `mc-attach` asks who you are in game each time, so nobody else can pretend to be you, and warns you if `online-mode` is off. Other AIs have to do that themselves
+
+It only listens on the server's own machine by default, so use an SSH tunnel to reach it (`ssh -L 25580:127.0.0.1:25580 you@server`). If you'd rather open it up, set `bind` to `0.0.0.0` and `public-host` to your server's address in `config.yml` before adding people, then open the port (`port`, default `25580`) in your firewall
+
+**Anyone with one of those files can run any command on your server, so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one. These only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
+
+All of that is kept outside the server folder (`.ai-connector` in the home folder of whoever runs the server), so people who can upload files to your server can't add themselves. Tokens put in `plugins/AIConnector` are ignored (apart from `config.yml`, everything is). If there's nowhere outside the server folder (a lot of hosts are like this), you have to check the list and do `aiconnector approve` in the console every time the server starts (or `aiconnector discard` if you don't recognise one). The tokens are in `plugins/AIConnector/untrusted` then, so people who can read your files could copy the `.json`s if you leave them there. You can pick the folder with `-Daiconnector.secrets=<folder>` in your start command. This can't stop someone who can upload plugins though, since a plugin can do anything
+
+Everything sent is encrypted. The `.json` has the server's fingerprint, so the AI's side can check it's talking to the right server before sending the token (`mc-attach` does). Wrong tokens get logged. Every command gets put in the server log, with whose token it was and the address it came from
+
+`ai.talk` is for who can talk to the AI, anyone without it gets ignored. Everyone has it by default, unless you have a permission manager (LuckPerms, etc), then you have to give it out yourself
+
+`ai.bypass` lets people ask for anything without their permissions being checked, including restarting the server or changing its plugins. The AI should still say no to stupid stuff, like a billion tnt minecarts, but that's up to the AI. With `mc-attach`, if it was started in a plugin's folder they can also ask for changes to that plugin. OPs have both (`ai.*`) unless you set one to `false` for them, so be careful who you OP
+
+Without `ai.bypass`, the AI shouldn't do anything for someone that they couldn't do themselves. So if someone asks for the seed and doesn't have `minecraft.command.seed` (or OP), it should say no. The AI has to ask the plugin to check this, then it's done with their UUID so Bedrock players work too. Only Minecraft's own commands can be checked, so commands from plugins are always a no (stuff like Essentials checks permissions where this can't see it). See [Permissions.java](src/main/java/xyz/blord/connector/Permissions.java) if you want to change how
+
+You can also pick who's allowed to connect with `allowed-ips`. If the port is open to the internet, someone could still fill up all the connections so the AI can't get in, so block everyone else in your firewall if you can
+
+The AI can download region files for backups and to check what it built. Set `allow-region-download` to `false` if you don't want that. See [ConnectorPlugin.java](src/main/java/xyz/blord/connector/ConnectorPlugin.java) for where it looks for them
+
+Chat sent while the AI isn't listening is kept (the last 2000 messages), so it can catch up later. It's lost if the server restarts though, but the AI's side can tell that something might be missing
+
+You can have multiple AIs attached at once, just give each one its own token. Each one has its own wakeup phrase, so you can say "claude do this" to one and "chat do that" to another. Set it with `aiconnector add <name> <phrase>` or change it later with `aiconnector phrase <name> <phrase>` (it's the name if you don't pick one). It won't let you pick one that has another one's phrase in it, and if a message has multiple phrases it goes to whoever's came first (so "claude, tell me in chat when you're done" only goes to claude). With `mc-attach` the token's name is also what shows in chat. They take turns running commands and share the same 30ms per tick, so more AIs doesn't mean more lag. Areas they keep loaded stay loaded until all of them are done. They don't know about each other though, so don't let two build in the same spot
+
+It can stop the server but not start it, since the plugin isn't running when the server is off. `/restart` should work if you set `restart-script` in `spigot.yml`, but I haven't tested that
+
+<details id="requests">
+  <summary>Requests, if you want to use another AI or make your own client</summary>
+
+Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServer.java](src/main/java/xyz/blord/connector/ConnectorServer.java)
+
+| Request | What it does |
+|---|---|
+| `GET /v1/status` | Version, TPS and who's online |
+| `POST /v1/command` with `{"command": "..."}` | Runs a command and sends back what it said |
+| `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`) |
+| `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster. If you get less answers than commands, the rest didn't run |
+| `POST /v1/can` with `{"player": "uuid", "nodes": [], "commands": []}` | Checks what a player is allowed to do |
+| `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token) and sends back its `id`. Let go after 30 minutes without commands |
+| `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
+| `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
+| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones). `to` is the name of the token that the message is for |
+| `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
+
+</details>
+
+To build it yourself, run `./gradlew build` and the jar will be in `build/libs`

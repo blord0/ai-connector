@@ -1,0 +1,23 @@
+name: AIConnector
+version: '${version}'
+main: xyz.blord.connector.ConnectorPlugin
+api-version: '26.3'
+description: Lets a remote client run commands and read chat over an encrypted port
+softdepend: [LuckPerms, PermissionsEx, GroupManager, UltraPermissions, bPermissions, PowerRanks, zPermissions]
+commands:
+  aiconnector:
+    description: Manages who can connect (console only)
+    usage: 'aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | list | approve | discard>'
+permissions:
+  ai.*:
+    description: Every AI permission
+    default: op
+    children:
+      ai.talk: true
+      ai.bypass: true
+  ai.talk:
+    description: Can talk to the AI. Everyone has it by default, unless a permission manager is installed
+    default: op
+  ai.bypass:
+    description: Can ask the AI for anything without other permissions being checked
+    default: op

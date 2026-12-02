@@ -1,0 +1,12 @@
+# Address to listen on. 127.0.0.1 = only this machine (use with an SSH tunnel). 0.0.0.0 = every network.
+bind: 127.0.0.1
+port: 25580
+
+# Address clients use to reach this server. Written into new connection files.
+public-host: ""
+
+# Only these IP addresses may connect. Empty = any address (the token is still needed).
+allowed-ips: []
+
+# Let clients download region, entities and poi files (used for backups and checking builds).
+allow-region-download: true
