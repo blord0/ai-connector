@@ -53,6 +53,11 @@ final class Tokens {
                     throw new IOException(file + " was changed by something else");
                 }
             }
+            saved.forEach((name, entry) -> saved.forEach((other, its) -> {
+                if (!name.equals(other) && find(entry.phrase(), its.phrase()) >= 0) {
+                    throw new IllegalStateException(file + " has clashing phrases: " + name + " and " + other);
+                }
+            }));
             if (trusted) {
                 hashes = Map.copyOf(saved);
             } else {

@@ -3,12 +3,14 @@ package xyz.blord.connector;
 import org.bukkit.World;
 import org.bukkit.plugin.Plugin;
 
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Keeps areas loaded for clients. A chunk stays loaded until nobody needs it anymore, so clients cannot unload
@@ -19,19 +21,26 @@ final class LoadedAreas {
     /** Areas of a client that ran no commands for this long are released, in case it crashed. */
     private static final long FORGET_MILLIS = 30 * 60_000;
 
+    private static final int MAX_LOADING = 32;
+
     private record Spot(World world, int x, int z) {
+    }
+
+    private record Request(Area area, Spot spot) {
     }
 
     private static final class Area {
         final String client;
+        final World world;
         final int total;
         final Set<Spot> loaded = new HashSet<>();
         boolean released;
         boolean failed;
         long lastUsed = System.currentTimeMillis();
 
-        Area(String client, int total) {
+        Area(String client, World world, int total) {
             this.client = client;
+            this.world = world;
             this.total = total;
         }
     }
@@ -42,6 +51,8 @@ final class LoadedAreas {
     private final Plugin plugin;
     private final Map<String, Area> areas = new HashMap<>();
     private final Map<Spot, Integer> users = new HashMap<>();
+    private final ArrayDeque<Request> waiting = new ArrayDeque<>();
+    private int loading;
 
     LoadedAreas(Plugin plugin) {
         this.plugin = plugin;
@@ -56,22 +67,41 @@ final class LoadedAreas {
         if (count > MAX_CHUNKS - used) {
             return null;
         }
-        Area area = new Area(client, (int) count);
+        Area area = new Area(client, world, (int) count);
         String id = UUID.randomUUID().toString();
         areas.put(id, area);
         for (int cx = cx0; cx <= cx1; cx++) {
             for (int cz = cz0; cz <= cz1; cz++) {
-                Spot spot = new Spot(world, cx, cz);
-                world.getChunkAtAsync(cx, cz).whenComplete((chunk, error) -> {
-                    if (error != null) {
-                        area.failed = true;
-                    } else if (!area.released && area.loaded.add(spot) && users.merge(spot, 1, Integer::sum) == 1) {
-                        world.addPluginChunkTicket(spot.x(), spot.z(), plugin);
-                    }
-                });
+                waiting.add(new Request(area, new Spot(world, cx, cz)));
             }
         }
         return id;
+    }
+
+    /** Called every tick. Only a few chunks load at once, also after areas were released, so nobody can flood it. */
+    void tick() {
+        while (loading < MAX_LOADING && !waiting.isEmpty()) {
+            Request request = waiting.poll();
+            Area area = request.area();
+            Spot spot = request.spot();
+            if (area.released) {
+                continue;
+            }
+            loading++;
+            spot.world().getChunkAtAsync(spot.x(), spot.z()).whenComplete((chunk, error) -> {
+                loading--;
+                if (error != null) {
+                    area.failed = true;
+                } else if (!area.released && area.loaded.add(spot) && users.merge(spot, 1, Integer::sum) == 1) {
+                    spot.world().addPluginChunkTicket(spot.x(), spot.z(), plugin);
+                }
+            });
+        }
+    }
+
+    /** The world is being unloaded, so nothing in it can stay loaded. */
+    void worldGone(World world) {
+        releaseIf(a -> a.world == world);
     }
 
     /** Null if it is not an area of this client. */
@@ -104,7 +134,7 @@ final class LoadedAreas {
         releaseIf(a -> now - a.lastUsed > FORGET_MILLIS);
     }
 
-    private void releaseIf(java.util.function.Predicate<Area> test) {
+    private void releaseIf(Predicate<Area> test) {
         for (Iterator<Area> i = areas.values().iterator(); i.hasNext(); ) {
             Area area = i.next();
             if (test.test(area)) {
@@ -116,6 +146,7 @@ final class LoadedAreas {
 
     private void free(Area area) {
         area.released = true;
+        waiting.removeIf(request -> request.area() == area);
         for (Spot spot : area.loaded) {
             if (users.merge(spot, -1, Integer::sum) <= 0) {
                 users.remove(spot);

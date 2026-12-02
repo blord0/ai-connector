@@ -34,7 +34,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /** The HTTPS server. Nothing is read or answered without the token. */
@@ -46,6 +48,8 @@ final class ConnectorServer {
     private static final Set<String> KINDS = Set.of("region", "entities", "poi");
 
     private static final int MAX_BATCH = 2000;
+    private static final int MAX_CHECKS = 200;
+    private static final int MAX_REQUESTS = 32;
     private static final long MAX_REGION = 512L * 1024 * 1024;
 
     private record Failures(int count, long since) {
@@ -60,6 +64,8 @@ final class ConnectorServer {
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<String, Failures> failures = new ConcurrentHashMap<>();
     private final Gson gson = new GsonBuilder().serializeNulls().create();
+    private final Map<String, Semaphore> open = new ConcurrentHashMap<>();
+    private final Semaphore downloads = new Semaphore(2);
     private long lastFailureLog;
     private int unloggedFailures;
 
@@ -107,17 +113,15 @@ final class ConnectorServer {
             if (client == null) {
                 return;
             }
-            String route = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
-            switch (route) {
-                case "GET /v1/status" -> reply(exchange, 200, plugin.status(client));
-                case "POST /v1/command" -> command(exchange, client);
-                case "POST /v1/can" -> can(exchange);
-                case "POST /v1/load" -> load(exchange, client);
-                case "POST /v1/loaded" -> loaded(exchange, client);
-                case "POST /v1/unload" -> unload(exchange, client);
-                case "GET /v1/events" -> events(exchange, client);
-                case "GET /v1/region" -> region(exchange);
-                default -> error(exchange, 404, "no such route");
+            Semaphore requests = open.computeIfAbsent(client, name -> new Semaphore(MAX_REQUESTS));
+            if (!requests.tryAcquire()) {
+                error(exchange, 503, "too many requests at once");
+                return;
+            }
+            try {
+                route(exchange, client);
+            } finally {
+                requests.release();
             }
         } catch (InterruptedException | CancellationException e) {
             Thread.currentThread().interrupt();
@@ -133,11 +137,30 @@ final class ConnectorServer {
                 error(exchange, 400, "bad request");
                 return;
             }
+            if (e.getCause() instanceof CancellationException) {
+                error(exchange, 401, "the token was removed");
+                return;
+            }
             plugin.getSLF4JLogger().warn("Request failed", e);
             error(exchange, 500, "request failed, see the server log");
         } catch (Exception e) {
             plugin.getSLF4JLogger().warn("Request failed", e);
             error(exchange, 500, "request failed, see the server log");
+        }
+    }
+
+    private void route(HttpExchange exchange, String client) throws Exception {
+        String route = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+        switch (route) {
+            case "GET /v1/status" -> reply(exchange, 200, plugin.status(client));
+            case "POST /v1/command" -> command(exchange, client);
+            case "POST /v1/can" -> can(exchange, client);
+            case "POST /v1/load" -> load(exchange, client);
+            case "POST /v1/loaded" -> loaded(exchange, client);
+            case "POST /v1/unload" -> unload(exchange, client);
+            case "GET /v1/events" -> events(exchange, client);
+            case "GET /v1/region" -> region(exchange);
+            default -> error(exchange, 404, "no such route");
         }
     }
 
@@ -232,7 +255,7 @@ final class ConnectorServer {
         }
         int x0 = number(json, "x0"), z0 = number(json, "z0"), x1 = number(json, "x1"), z1 = number(json, "z1");
         NamespacedKey key = NamespacedKey.fromString(json.has("world") ? text(json, "world") : "minecraft:overworld");
-        String id = plugin.sync(() -> {
+        String id = plugin.sync(still(exchange), () -> {
             World world = key == null ? null : Bukkit.getWorld(key);
             if (world == null) {
                 throw new IllegalArgumentException("no such world");
@@ -252,7 +275,7 @@ final class ConnectorServer {
             return;
         }
         String id = text(json, "id");
-        LoadedAreas.Progress progress = plugin.sync(() -> plugin.areas.progress(client, id));
+        LoadedAreas.Progress progress = plugin.sync(still(exchange), () -> plugin.areas.progress(client, id));
         if (progress == null) {
             error(exchange, 404, "no such area");
         } else {
@@ -266,7 +289,7 @@ final class ConnectorServer {
             return;
         }
         String id = text(json, "id");
-        if (plugin.sync(() -> plugin.areas.release(client, id))) {
+        if (plugin.sync(still(exchange), () -> plugin.areas.release(client, id))) {
             reply(exchange, 200, Map.of());
         } else {
             error(exchange, 404, "no such area");
@@ -281,12 +304,17 @@ final class ConnectorServer {
         return value;
     }
 
-    private void can(HttpExchange exchange) throws Exception {
+    private void can(HttpExchange exchange, String client) throws Exception {
         JsonObject json = body(exchange);
         if (json == null) {
             return;
         }
-        Map<String, Object> answer = plugin.can(uuid(json, "player"), texts(json, "nodes"), texts(json, "commands"));
+        List<String> nodes = texts(json, "nodes");
+        List<String> commands = texts(json, "commands");
+        if (nodes.size() + commands.size() > MAX_CHECKS) {
+            throw new IllegalArgumentException("too many");
+        }
+        Map<String, Object> answer = plugin.can(client, uuid(json, "player"), nodes, commands, still(exchange));
         if (answer == null) {
             error(exchange, 404, "that player is not online");
         } else {
@@ -308,7 +336,7 @@ final class ConnectorServer {
         }
         String ip = exchange.getRemoteAddress().getAddress().getHostAddress();
         List<String> outputs = plugin.runCommands(commands, forPlayer, client, client + " (" + ip + ")",
-                () -> credentials.tokens().owner(exchange.getRequestHeaders().getFirst("Authorization")) != null);
+                still(exchange));
         if (batch) {
             reply(exchange, 200, Map.of("outputs", outputs));
         } else if (outputs.isEmpty()) {
@@ -316,8 +344,15 @@ final class ConnectorServer {
         } else if (outputs.getFirst() == null) {
             error(exchange, 422, "that player is not online or may not run this command");
         } else {
-            reply(exchange, 200, Map.of("output", outputs.getFirst()));
+            boolean asPlayer = outputs.getFirst().equals(ConnectorPlugin.RAN_AS_PLAYER);
+            reply(exchange, 200, Map.of("output", outputs.getFirst(), "asPlayer", asPlayer && forPlayer != null));
         }
+    }
+
+    /** Whether the token of this request still works. */
+    private BooleanSupplier still(HttpExchange exchange) {
+        String authorization = exchange.getRequestHeaders().getFirst("Authorization");
+        return () -> credentials.tokens().owner(authorization) != null;
     }
 
     private static String clean(String command) {
@@ -353,12 +388,23 @@ final class ConnectorServer {
             error(exchange, 403, "not allowed");
             return;
         }
-        Path file = plugin.regionFile(query.getOrDefault("world", "minecraft:overworld"), kind,
-                Integer.parseInt(query.get("x")), Integer.parseInt(query.get("z")), "1".equals(query.get("big")));
+        String world = query.getOrDefault("world", "minecraft:overworld");
+        int x = Integer.parseInt(query.get("x")), z = Integer.parseInt(query.get("z"));
+        boolean big = "1".equals(query.get("big"));
+        Path file = plugin.sync(still(exchange), () -> plugin.regionFile(world, kind, x, z, big));
         if (file == null) {
             error(exchange, 404, "no such region");
             return;
         }
+        downloads.acquire(); // the whole file is kept in memory
+        try {
+            send(exchange, file);
+        } finally {
+            downloads.release();
+        }
+    }
+
+    private void send(HttpExchange exchange, Path file) throws Exception {
         byte[] data;
         try {
             data = readUnchanged(file);
@@ -375,7 +421,7 @@ final class ConnectorServer {
         if (data.length > 0) {
             exchange.getResponseBody().write(data);
         }
-    }
+        }
 
     /** Reads a file, and tries again if the server wrote to it meanwhile. */
     private static byte[] readUnchanged(Path file) throws IOException, InterruptedException {

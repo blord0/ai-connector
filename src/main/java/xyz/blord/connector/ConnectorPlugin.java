@@ -1,6 +1,7 @@
 package xyz.blord.connector;
 
 import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import org.bukkit.Bukkit;
@@ -13,10 +14,16 @@ import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.server.PluginEnableEvent;
 import org.bukkit.event.server.ServerCommandEvent;
+import org.bukkit.event.server.ServerLoadEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
+import org.bukkit.plugin.RegisteredListener;
 import org.bukkit.permissions.Permission;
 import org.bukkit.permissions.PermissionDefault;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -25,18 +32,24 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
 public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private static final long COMMAND_TIMEOUT_SECONDS = 60;
+    private static final long ASKED_MILLIS = 10 * 60_000;
+    static final String RAN_AS_PLAYER = "Ran as the player, so the reply only went to them";
 
     private static final List<String> PERMISSION_MANAGERS = List.of("LuckPerms", "PermissionsEx", "GroupManager",
             "UltraPermissions", "bPermissions", "PowerRanks", "zPermissions");
@@ -44,6 +57,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private final EventLog events = new EventLog();
     private final CommandQueue queue = new CommandQueue();
     final LoadedAreas areas = new LoadedAreas(this);
+    /** Per client, when each player last talked to it. Main thread only. */
+    private final Map<String, Map<UUID, Long>> asked = new HashMap<>();
     private ConnectorServer server;
     private Credentials credentials;
     private PrivateFolder privateFolder;
@@ -69,6 +84,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         setTalkDefault();
         getServer().getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, queue::tick, 1, 1);
+        Bukkit.getScheduler().runTaskTimer(this, areas::tick, 1, 1);
+        listenFirst();
         Bukkit.getScheduler().runTaskTimer(this, areas::forgetOld, 1200, 1200);
         getSLF4JLogger().info("Listening on {}:{}", getConfig().getString("bind", "127.0.0.1"), port);
         for (String old : List.of("secrets", "connections", "connection.json")) {
@@ -115,8 +132,9 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
 
     /**
      * Commands typed in the console come through this event. Commands that plugins run as the console do not.
-     * Plugins can fire the event themselves, so it also has to come from the code that reads the console.
-     * A plugin that reaches into the server's own code could still fake that.
+     * Plugins can fire the event themselves, so it also has to come from the code that reads the console. They can
+     * also change what was typed, so this listener is kept first. A plugin that really wants to can still get
+     * around that, because plugins can do anything.
      */
     @EventHandler(priority = EventPriority.LOWEST)
     public void onConsole(ServerCommandEvent event) {
@@ -134,6 +152,32 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             getSLF4JLogger().error("The change could not be saved. Removed tokens stay off until the server stops, "
                     + "but may work again after it starts", e);
         }
+    }
+
+    /** Puts this plugin's listener before those of the others. */
+    private void listenFirst() {
+        HandlerList list = ServerCommandEvent.getHandlerList();
+        for (RegisteredListener listener : list.getRegisteredListeners()) {
+            if (listener.getPlugin() != this && listener.getPriority() == EventPriority.LOWEST) {
+                list.unregister(listener);
+                list.register(listener);
+            }
+        }
+    }
+
+    @EventHandler
+    public void onPlugin(PluginEnableEvent event) {
+        Bukkit.getScheduler().runTask(this, this::listenFirst);
+    }
+
+    @EventHandler
+    public void onStart(ServerLoadEvent event) {
+        listenFirst();
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onWorldUnload(WorldUnloadEvent event) {
+        areas.worldGone(event.getWorld());
     }
 
     private boolean typed() {
@@ -182,11 +226,15 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                     : "Made " + file + " [" + tokens.id(name) + "], it listens for \"" + phrase + "\" - move it to the client privately, then delete it here";
         }
         if (name != null && args.getFirst().equals("remove")) {
-            if (!tokens.remove(name)) {
-                return "There is no token with that name";
+            try {
+                if (!tokens.remove(name)) {
+                    return "There is no token with that name";
+                }
+            } finally {
+                areas.releaseAll(name);
+                asked.remove(name);
+                Files.deleteIfExists(credentials.connectionFile(name));
             }
-            areas.releaseAll(name);
-            Files.deleteIfExists(credentials.connectionFile(name));
             return "Removed, it does not work anymore";
         }
         return "aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | list | approve | discard>";
@@ -194,9 +242,13 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
-        // chat from players who may not talk is never stored or sent
-        if (Permissions.hasNode(event.getPlayer(), Permissions.TALK)) {
-            add("chat", event.getPlayer(), PlainTextComponentSerializer.plainText().serialize(event.originalMessage()));
+        Player player = event.getPlayer();
+        String text = PlainTextComponentSerializer.plainText().serialize(event.originalMessage());
+        // permissions can only be read safely on the main thread
+        if (Bukkit.isPrimaryThread()) {
+            chat(player, text);
+        } else if (isEnabled()) {
+            Bukkit.getScheduler().runTask(this, () -> chat(player, text));
         }
     }
 
@@ -210,8 +262,27 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         add("quit", event.getPlayer(), "");
     }
 
+    /** Chat from players who may not talk is never stored or sent. */
+    private void chat(Player player, String text) {
+        if (Permissions.hasNode(player, Permissions.TALK)) {
+            String to = credentials.tokens().addressee(text);
+            if (to != null) {
+                asked.computeIfAbsent(to, name -> new HashMap<>()).put(player.getUniqueId(), System.currentTimeMillis());
+            }
+            events.add("chat", player.getName(), player.getUniqueId().toString(), text,
+                    Permissions.hasNode(player, Permissions.BYPASS), to);
+        }
+    }
+
     private void add(String type, Player player, String text) {
-        events.add(type, player.getName(), player.getUniqueId().toString(), text, Permissions.hasNode(player, Permissions.BYPASS), type.equals("chat") ? credentials.tokens().addressee(text) : null);
+        events.add(type, player.getName(), player.getUniqueId().toString(), text,
+                Permissions.hasNode(player, Permissions.BYPASS), null);
+    }
+
+    /** Whether the player talked to this client a short time ago, so it cannot act as someone who did not ask. */
+    private boolean askedRecently(String client, UUID player) {
+        Map<UUID, Long> times = asked.getOrDefault(client, Map.of());
+        return System.currentTimeMillis() - times.getOrDefault(player, 0L) < ASKED_MILLIS;
     }
 
     /** Everyone may talk, unless a permission manager decides who can. */
@@ -225,21 +296,43 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                 : "No permission manager found, everyone has {}", Permissions.TALK);
     }
 
-    /** What a player may do, or null if they are not online. */
-    Map<String, Object> can(UUID id, List<String> nodes, List<String> commands) throws Exception {
-        return Bukkit.getScheduler().callSyncMethod(this, () -> {
+    /** What a player may do, or null if they are not online. Commands are answered with yes, no or as-player. */
+    Map<String, Object> can(String client, UUID id, List<String> nodes, List<String> commands,
+                            BooleanSupplier stillAllowed) throws Exception {
+        List<Callable<Object>> steps = new ArrayList<>();
+        steps.add(() -> {
             Player player = Bukkit.getPlayer(id);
-            if (player == null) {
-                return null;
-            }
-            Map<String, Boolean> nodeAnswers = new LinkedHashMap<>();
-            nodes.forEach(node -> nodeAnswers.put(node, Permissions.hasNode(player, node)));
-            Map<String, Boolean> commandAnswers = new LinkedHashMap<>();
-            commands.forEach(command -> commandAnswers.put(command, Permissions.canRun(player, command)));
-            return Map.<String, Object>of("player", player.getName(), "uuid", id.toString(), "op", player.isOp(),
-                    "bypass", Permissions.hasNode(player, Permissions.BYPASS),
-                    "nodes", nodeAnswers, "commands", commandAnswers);
-        }).get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            return player == null ? null : Map.of("player", player.getName(), "uuid", id.toString(),
+                    "op", player.isOp(), "bypass", Permissions.hasNode(player, Permissions.BYPASS));
+        });
+        nodes.forEach(node -> steps.add(() -> {
+            Player player = Bukkit.getPlayer(id);
+            return player == null ? null : Permissions.hasNode(player, node);
+        }));
+        commands.forEach(command -> steps.add(() -> {
+            Player player = Bukkit.getPlayer(id);
+            return player == null ? null : Permissions.canRun(player, command).name().toLowerCase(Locale.ROOT).replace('_', '-');
+        }));
+        List<Object> results = queue.run(client, steps, stillAllowed);
+        if (results.size() < steps.size()) {
+            throw new TimeoutException();
+        }
+        if (results.contains(null)) {
+            return null;
+        }
+        Map<String, Object> answer = new LinkedHashMap<>();
+        ((Map<?, ?>) results.getFirst()).forEach((key, value) -> answer.put((String) key, value));
+        Map<String, Object> nodeAnswers = new LinkedHashMap<>();
+        Map<String, Object> commandAnswers = new LinkedHashMap<>();
+        for (int i = 0; i < nodes.size(); i++) {
+            nodeAnswers.put(nodes.get(i), results.get(1 + i));
+        }
+        for (int i = 0; i < commands.size(); i++) {
+            commandAnswers.put(commands.get(i), results.get(1 + nodes.size() + i));
+        }
+        answer.put("nodes", nodeAnswers);
+        answer.put("commands", commandAnswers);
+        return answer;
     }
 
     /**
@@ -249,12 +342,19 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
      */
     List<String> runCommands(List<String> commands, UUID forPlayer, String client, String from,
                              BooleanSupplier stillAllowed) throws Exception {
-        return queue.run(commands, command -> runNow(command, forPlayer, client, from), stillAllowed);
+        List<Callable<String>> steps = commands.stream()
+                .map(command -> (Callable<String>) () -> runNow(command, forPlayer, client, from)).toList();
+        return queue.run(client, steps, stillAllowed);
     }
 
     /** Runs something on the main thread and waits for it. */
-    <T> T sync(Callable<T> task) throws Exception {
-        return Bukkit.getScheduler().callSyncMethod(this, task).get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    <T> T sync(BooleanSupplier stillAllowed, Callable<T> task) throws Exception {
+        return Bukkit.getScheduler().callSyncMethod(this, () -> {
+            if (!stillAllowed.getAsBoolean()) {
+                throw new CancellationException("the token was removed");
+            }
+            return task.call();
+        }).get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
     private String runNow(String command, UUID forPlayer, String client, String from) {
@@ -266,7 +366,11 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }
         if (forPlayer != null) {
             Player player = Bukkit.getPlayer(forPlayer);
-            if (player == null || !Permissions.canRun(player, command)) {
+            Permissions.Answer answer = player == null ? Permissions.Answer.NO : Permissions.canRun(player, command);
+            if (answer == Permissions.Answer.AS_PLAYER && askedRecently(client, forPlayer)) {
+                return runAsPlayer(player, command, client, who);
+            }
+            if (answer != Permissions.Answer.YES) {
                 getSLF4JLogger().info("{} was refused: {}", who, command);
                 return null;
             }
@@ -286,8 +390,34 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                 cause = cause.getCause();
             }
             output.add(String.valueOf(cause.getMessage()));
+        } catch (RuntimeException e) {
+            getSLF4JLogger().warn("A command failed", e);
+            output.add("The command failed: " + e.getMessage()); // other commands of the batch did run
         }
         return String.join("\n", output);
+    }
+
+    /** As if the player had typed it, so the command checks their permissions by itself. */
+    private String runAsPlayer(Player player, String command, String client, String who) {
+        String line = Permissions.clean(command);
+        player.sendMessage(Component.text("[" + client + "] I can't tell if you're allowed to use /" + line.split("\\s+", 2)[0]
+                + ", so I'm running it as you. I can't see what it replies."));
+        // other plugins can stop or change commands that players type
+        PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, "/" + line);
+        getServer().getPluginManager().callEvent(event);
+        String changed = Permissions.clean(event.getMessage());
+        if (event.isCancelled() || Permissions.isOwnCommand(changed)) {
+            getSLF4JLogger().info("{} was stopped by another plugin: {}", who, command);
+            return null;
+        }
+        getSLF4JLogger().info("{} ran as the player: {}", who, changed);
+        try {
+            Bukkit.dispatchCommand(event.getPlayer(), changed);
+        } catch (RuntimeException e) {
+            getSLF4JLogger().warn("A command failed", e);
+            return "The command failed";
+        }
+        return RAN_AS_PLAYER;
     }
 
     Map<String, Object> status(String client) throws Exception {
