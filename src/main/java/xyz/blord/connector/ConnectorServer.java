@@ -162,7 +162,7 @@ final class ConnectorServer {
             return;
         }
         switch (route) {
-            case "GET /v1/status" -> reply(exchange, 200, plugin.status(client));
+            case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange)));
             case "POST /v1/command" -> command(exchange, client);
             case "POST /v1/can" -> can(exchange, client);
             case "POST /v1/load" -> load(exchange, client);
@@ -354,12 +354,12 @@ final class ConnectorServer {
         } else if (outputs.getFirst() == null) {
             error(exchange, 422, "that player is not online or may not run this command");
         } else {
-            boolean asPlayer = outputs.getFirst().equals(ConnectorPlugin.RAN_AS_PLAYER);
+            boolean asPlayer = outputs.getFirst().equals(ConnectorPlugin.RAN_AS_PLAYER)
+                    || outputs.getFirst().equals(ConnectorPlugin.FAILED_AS_PLAYER);
             reply(exchange, 200, Map.of("output", outputs.getFirst(), "asPlayer", asPlayer && forPlayer != null));
         }
     }
 
-    /** Whether the token of this request still works. */
     /** Agents that asked for something in the last minute. Their listeners ask every 25 seconds. */
     List<String> connected() {
         long since = System.currentTimeMillis() - 60_000;
@@ -373,14 +373,27 @@ final class ConnectorServer {
 
     /** Returns false if it already was. */
     boolean setDisabled(String client, boolean off) {
-        return off ? disabled.add(client) : disabled.remove(client);
+        if (off) {
+            if (!disabled.add(client)) {
+                return false;
+            }
+            events.hide(client);
+            return true;
+        }
+        if (!disabled.contains(client)) {
+            return false;
+        }
+        events.show(client); // first, so what was said until now is hidden before it gets anything
+        return disabled.remove(client);
     }
 
     void forget(String client) {
+        events.forget(client);
         disabled.remove(client);
         seen.remove(client);
     }
 
+    /** Whether the token of this request still works. */
     private BooleanSupplier still(HttpExchange exchange) {
         String authorization = exchange.getRequestHeaders().getFirst("Authorization");
         return () -> {
@@ -410,10 +423,10 @@ final class ConnectorServer {
             return; // the token was removed while waiting
         }
         seen.put(client, System.currentTimeMillis());
-        // what is said while turned off is skipped for good, it is not sent later
+        // what is said while turned off is skipped for good, also if the agent was not listening then
         boolean off = disabled.contains(client);
         reply(exchange, 200, Map.of("session", events.session, "last", batch.last(),
-                "events", off ? List.of() : batch.events(), "lostChat", off ? 0 : batch.lostChat(),
+                "events", off ? List.of() : events.visible(client, batch.events()), "lostChat", off ? 0 : batch.lostChat(),
                 "now", System.currentTimeMillis(), "disabled", off,
                 "onlineMode", Bukkit.getOnlineMode(), "phrase", credentials.tokens().phrase(client),
                 "you", client));
@@ -429,13 +442,18 @@ final class ConnectorServer {
         String world = query.getOrDefault("world", "minecraft:overworld");
         int x = Integer.parseInt(query.get("x")), z = Integer.parseInt(query.get("z"));
         boolean big = "1".equals(query.get("big"));
-        Path file = plugin.sync(still(exchange), () -> plugin.regionFile(world, kind, x, z, big));
+        BooleanSupplier still = still(exchange);
+        Path file = plugin.sync(still, () -> plugin.regionFile(world, kind, x, z, big));
         if (file == null) {
             error(exchange, 404, "no such region");
             return;
         }
         downloads.acquire(); // the whole file is kept in memory
         try {
+            if (!still.getAsBoolean()) {
+                error(exchange, 401, "the token was removed or turned off");
+                return;
+            }
             send(exchange, file);
         } finally {
             downloads.release();
@@ -459,7 +477,7 @@ final class ConnectorServer {
         if (data.length > 0) {
             exchange.getResponseBody().write(data);
         }
-        }
+    }
 
     /** Reads a file, and tries again if the server wrote to it meanwhile. */
     private static byte[] readUnchanged(Path file) throws IOException, InterruptedException {

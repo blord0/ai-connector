@@ -1,13 +1,19 @@
 package xyz.blord.connector;
 
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.context.CommandContextBuilder;
+import com.mojang.brigadier.context.ParsedCommandNode;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginIdentifiableCommand;
 import org.bukkit.entity.Player;
 import org.bukkit.permissions.Permission;
 import org.bukkit.permissions.PermissionAttachmentInfo;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.java.JavaPlugin;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -134,11 +140,44 @@ final class Permissions {
             return Answer.NO;
         }
         if (isVanilla(command)) {
-            return Answer.YES;
+            return inside(player, command, words);
         }
         Answer answer = command instanceof PluginIdentifiableCommand owned
                 ? fits(player, owned.getPlugin(), command, words) : Answer.AS_PLAYER;
         return answer == Answer.YES && chained ? Answer.AS_PLAYER : answer;
+    }
+
+    /**
+     * Some of Minecraft's commands need more for parts of them, like "random reset" when everyone may use random.
+     * Reads the command as the console would, then checks each word of it for the player.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Answer inside(Player player, Command command, String[] words) {
+        try {
+            // Paper has no API for this
+            Method source = command.getClass().getMethod("getListener", CommandSender.class);
+            Object server = Bukkit.getServer().getClass().getMethod("getServer").invoke(Bukkit.getServer());
+            Object commands = server.getClass().getMethod("getCommands").invoke(server);
+            CommandDispatcher dispatcher = (CommandDispatcher) commands.getClass().getMethod("getDispatcher").invoke(commands);
+            Object asPlayer = source.invoke(null, player);
+            String[] line = words.clone();
+            line[0] = line[0].toLowerCase(Locale.ROOT);
+            CommandContextBuilder context = dispatcher.parse(String.join(" ", line),
+                    source.invoke(null, Bukkit.getConsoleSender())).getContext();
+            boolean first = true; // the command itself was checked already
+            for (; context != null; context = context.getChild()) {
+                for (ParsedCommandNode node : (List<ParsedCommandNode>) context.getNodes()) {
+                    if (!first && !node.getNode().canUse(asPlayer)) {
+                        return Answer.NO;
+                    }
+                    first = false;
+                }
+            }
+            return Answer.YES;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            JavaPlugin.getPlugin(ConnectorPlugin.class).getSLF4JLogger().warn("Could not check {}", words[0], e);
+            return Answer.AS_PLAYER;
+        }
     }
 
     /** The other name of a command that a plugin replaced (give and minecraft:give), or null if there is none. */
@@ -266,7 +305,8 @@ final class Permissions {
     /** Commands about other people usually need more, which cannot always be seen. */
     private static boolean namesOthers(Player player, List<String> args) {
         for (String arg : args) {
-            if (arg.contains("@") || arg.contains("*") || arg.equals("all") || arg.length() >= 32) {
+            if (arg.contains("@") || arg.contains("*") || arg.equals("all") || arg.length() >= 32
+                    || arg.chars().filter(c -> c == '-').count() >= 4) { // a UUID, which can be short (0-0-0-9-1f)
                 return true;
             }
             if (!arg.equalsIgnoreCase(player.getName())

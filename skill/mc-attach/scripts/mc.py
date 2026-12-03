@@ -37,7 +37,8 @@ UUID = re.compile(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$', re.I)
 
 def write_json(path, value):
     tmp = f'{path}.{os.getpid()}.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
+    # only for this user, because connection.json has the token
+    with open(tmp, 'w', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
         json.dump(value, f, indent=2)
     for i in range(5):
         try:
@@ -460,8 +461,11 @@ class RemoteServer(Server):
         finally:
             conn.close()
 
-    def call(self, method, path, body=None, timeout=90):
+    def call(self, method, path, body=None, timeout=90, none_on=None):
+        """Returns None if the server answers with the code none_on."""
         code, data = self.request(method, path, body, timeout)
+        if code == none_on:
+            return None
         try:
             value = json.loads(data)
         except ValueError:
@@ -506,23 +510,15 @@ class RemoteServer(Server):
         """Runs a command only if the player could run it themselves. Returns None if they may not."""
         if 'save-all' in command:
             self._fetched.clear()
-        code, data = self.request('POST', '/v1/command', {'command': command, 'for': player})
-        if code == 422:
+        value = self.call('POST', '/v1/command', {'command': command, 'for': player}, none_on=422)
+        if value is None:
             return None
-        if code != 200:
-            raise ConnectorError(f'connector error {code}')
-        value = json.loads(data)
         text = re.sub('\u00a7.', '', value['output'])
         return 'AS PLAYER: ' + text if value['asPlayer'] else text
 
     def can(self, player, nodes=(), commands=()):
         """{'op': bool, 'nodes': {...}, 'commands': {...}}, or None if the player is not online."""
-        code, data = self.request('POST', '/v1/can', {'player': player, 'nodes': list(nodes), 'commands': list(commands)})
-        if code == 404:
-            return None
-        if code != 200:
-            raise ConnectorError(f'connector error {code}')
-        return json.loads(data)
+        return self.call('POST', '/v1/can', {'player': player, 'nodes': list(nodes), 'commands': list(commands)}, none_on=404)
 
     def events(self, after, session, wait=25):
         q = f'/v1/events?after={after}&wait={wait}' + (f'&session={session}' if session else '')
@@ -1255,6 +1251,8 @@ def main():
             if not c['host'] or not c.get('token') or not c.get('fingerprint'):
                 raise SystemExit('connection.json is missing something; pass --host if it has no host')
         os.makedirs(state, exist_ok=True)
+        if os.name == 'posix':
+            os.chmod(state, 0o700)
         if c:
             write_json(os.path.join(state, 'connection.json'), c)
         write_json(os.path.join(state, 'config.json'), cfg)

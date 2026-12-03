@@ -11,6 +11,8 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandException;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -43,6 +45,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,6 +57,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private static final long LATE_REPLY_MILLIS = 500;
     private static final long ASKED_MILLIS = 10 * 60_000;
     static final String RAN_AS_PLAYER = "Ran as the player, so the reply only went to them";
+    static final String FAILED_AS_PLAYER = "Ran as the player, but the command failed";
 
     private static final List<String> PERMISSION_MANAGERS = List.of("LuckPerms", "PermissionsEx", "GroupManager",
             "UltraPermissions", "bPermissions", "PowerRanks", "zPermissions");
@@ -73,6 +77,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         Path folder = getDataFolder().toPath();
         int port = getConfig().getInt("port");
         try {
+            checkConfig();
             privateFolder = PrivateFolder.find(Path.of(""), folder);
             credentials = Credentials.loadOrCreate(privateFolder);
             server = new ConnectorServer(this, credentials, events,
@@ -106,6 +111,25 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             getSLF4JLogger().warn("If you know all of them, type in this console: aiconnector approve. If not: aiconnector discard");
         } else if (credentials.tokens().list().isEmpty()) {
             getSLF4JLogger().info("Nobody can connect yet. Type in this console: aiconnector add <name>");
+        }
+    }
+
+    /**
+     * Bukkit quietly uses the defaults for a broken config or a missing option. That must not happen with the ones
+     * that keep people out, because their defaults let everyone in.
+     */
+    private void checkConfig() throws IOException {
+        YamlConfiguration config = new YamlConfiguration();
+        try {
+            config.load(getDataFolder().toPath().resolve("config.yml").toFile());
+        } catch (InvalidConfigurationException e) {
+            throw new IOException("config.yml can't be read: " + e.getMessage(), e);
+        }
+        if (!config.isList("allowed-ips")) {
+            throw new IOException("config.yml needs allowed-ips, like [\"1.2.3.4\"] (or [] for any address)");
+        }
+        if (!config.isBoolean("allow-region-download")) {
+            throw new IOException("config.yml needs allow-region-download, true or false");
         }
     }
 
@@ -262,17 +286,21 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                     : name + " is turned on again. Chat from while it was off is not sent to it";
         }
         if (name != null && args.getFirst().equals("remove")) {
+            // only clean up after a token that exists, the name could be anything (like ../tokens)
+            boolean known = tokens.exists(name) && tokens.waiting().isEmpty();
             try {
                 if (!tokens.remove(name)) {
                     return "There is no token with that name";
                 }
             } finally {
-                areas.releaseAll(name);
-                asked.remove(name);
-                if (server != null) {
-                    server.forget(name);
+                if (known) {
+                    areas.releaseAll(name);
+                    asked.remove(name);
+                    if (server != null) {
+                        server.forget(name);
+                    }
+                    Files.deleteIfExists(credentials.connectionFile(name));
                 }
-                Files.deleteIfExists(credentials.connectionFile(name));
             }
             return "Removed, it does not work anymore";
         }
@@ -305,7 +333,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private void chat(Player player, String text) {
         if (Permissions.hasNode(player, Permissions.TALK)) {
             String to = credentials.tokens().addressee(text);
-            if (to != null) {
+            if (to != null && (server == null || !server.isDisabled(to))) {
                 asked.computeIfAbsent(to, name -> new HashMap<>()).put(player.getUniqueId(), System.currentTimeMillis());
             }
             events.add("chat", player.getName(), player.getUniqueId().toString(), text,
@@ -423,12 +451,20 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
 
     /** Runs something on the main thread and waits for it. */
     <T> T sync(BooleanSupplier stillAllowed, Callable<T> task) throws Exception {
-        return Bukkit.getScheduler().callSyncMethod(this, () -> {
+        Future<T> future = Bukkit.getScheduler().callSyncMethod(this, () -> {
             if (!stillAllowed.getAsBoolean()) {
                 throw new CancellationException("the token was removed");
             }
             return task.call();
-        }).get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        });
+        try {
+            return future.get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            if (future.cancel(false)) {
+                throw e; // it will not run later, when nobody waits for it anymore
+            }
+            return future.get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS); // it is running now
+        }
     }
 
     private String runNow(String command, UUID forPlayer, String client, String from, List<String> output) {
@@ -490,13 +526,13 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             Bukkit.dispatchCommand(event.getPlayer(), changed);
         } catch (RuntimeException e) {
             getSLF4JLogger().warn("A command failed", e);
-            return "The command failed";
+            return FAILED_AS_PLAYER;
         }
         return RAN_AS_PLAYER;
     }
 
-    Map<String, Object> status(String client) throws Exception {
-        return Bukkit.getScheduler().callSyncMethod(this, () -> Map.<String, Object>of(
+    Map<String, Object> status(String client, BooleanSupplier stillAllowed) throws Exception {
+        return sync(stillAllowed, () -> Map.<String, Object>of(
                 "you", client,
                 "phrase", credentials.tokens().phrase(client),
                 "version", Bukkit.getMinecraftVersion(),
@@ -505,7 +541,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                 "tps", Bukkit.getTPS()[0],
                 "players", Bukkit.getOnlinePlayers().stream()
                         .map(p -> Map.of("name", p.getName(), "uuid", p.getUniqueId().toString())).toList()
-        )).get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        ));
     }
 
     /** Finds a region file, or a chunk that was too big for its region file. Returns null if there is none. */
