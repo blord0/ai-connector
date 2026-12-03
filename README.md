@@ -3,6 +3,8 @@ Hello, I wanted an AI to be able to mess with Minecraft servers that aren't on m
 
 It's made for Paper 26.3 and needs Java 25. Other versions aren't tested
 
+The skill is in [`skill/mc-attach`](skill/mc-attach), copy that folder into `~/.claude/skills/` to use it. It works on Windows, Linux and Mac (it needs Python 3, `python3` instead of `python` on Linux/Mac). Keep it the same version as the plugin, since they change together
+
 To set it up, put the jar in `plugins` and start the server. Then type `aiconnector add <name>` in the server console, which makes a `<name>.json` and tells you where it is. Move that to the PC the AI runs on (privately) and delete it from the server. With `mc-attach` you then use it with `python -I mc.py <server> init --connection <name>.json`. `mc-attach` asks who you are in game each time, so nobody else can pretend to be you, and warns you if `online-mode` is off. Other AIs have to do that themselves
 
 It only listens on the server's own machine by default, so use an SSH tunnel to reach it (`ssh -L 25580:127.0.0.1:25580 you@server`). If you'd rather open it up, set `bind` to `0.0.0.0` and `public-host` to your server's address in `config.yml` before adding people, then open the port (`port`, default `25580`) in your firewall
