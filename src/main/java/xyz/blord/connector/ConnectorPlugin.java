@@ -69,7 +69,6 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private final Map<String, Map<UUID, Long>> asked = new HashMap<>();
     private ConnectorServer server;
     private Credentials credentials;
-    private PrivateFolder privateFolder;
 
     @Override
     public void onEnable() {
@@ -78,8 +77,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         int port = getConfig().getInt("port");
         try {
             checkConfig();
-            privateFolder = PrivateFolder.find(Path.of(""), folder);
-            credentials = Credentials.loadOrCreate(privateFolder);
+            credentials = Credentials.loadOrCreate(folder.toAbsolutePath().normalize());
             server = new ConnectorServer(this, credentials, events,
                     getConfig().getString("bind", "127.0.0.1"), port,
                     allowedIps(),
@@ -97,19 +95,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         listenFirst();
         Bukkit.getScheduler().runTaskTimer(this, areas::forgetOld, 1200, 1200);
         getSLF4JLogger().info("Listening on {}:{}", getConfig().getString("bind", "127.0.0.1"), port);
-        for (String old : List.of("secrets", "connections", "connection.json")) {
-            if (Files.exists(folder.resolve(old))) {
-                getSLF4JLogger().warn("Ignoring {}: credentials in the plugin folder are never used", folder.resolve(old));
-            }
-        }
-        if (!privateFolder.outside()) {
-            getSLF4JLogger().warn("There is no folder outside the server to keep tokens in, so they need approval after every start");
-        }
-        if (!credentials.tokens().waiting().isEmpty()) {
-            getSLF4JLogger().warn("Saved tokens that do not work yet: {} (certificate {})",
-                    String.join(", ", credentials.tokens().waiting()), credentials.fingerprint());
-            getSLF4JLogger().warn("If you know all of them, type in this console: aiconnector approve. If not: aiconnector discard");
-        } else if (credentials.tokens().list().isEmpty()) {
+        if (credentials.tokens().list().isEmpty()) {
             getSLF4JLogger().info("Nobody can connect yet. Type in this console: aiconnector add <name>");
         }
     }
@@ -167,7 +153,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
         List<String> options = List.of();
         if (args.length == 1) {
-            options = List.of("add", "phrase", "remove", "disable", "enable", "list", "approve", "discard");
+            options = List.of("add", "phrase", "remove", "disable", "enable", "list");
         } else if (args.length == 2 && server != null && (args[0].equalsIgnoreCase("disable") || args[0].equalsIgnoreCase("enable"))) {
             boolean off = args[0].equalsIgnoreCase("enable");
             options = server.connected().stream().filter(name -> server.isDisabled(name) == off).toList();
@@ -246,16 +232,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         Tokens tokens = credentials.tokens();
         String name = args.size() == 2 ? args.get(1) : null;
         if (args.equals(List.of("list"))) {
-            return "Tokens: " + String.join(", ", tokens.list())
-                    + (tokens.waiting().isEmpty() ? "" : " | not working yet: " + String.join(", ", tokens.waiting()));
-        }
-        if (args.equals(List.of("approve"))) {
-            tokens.approve();
-            return "Approved until the server stops: " + String.join(", ", tokens.list());
-        }
-        if (args.equals(List.of("discard"))) {
-            tokens.discard();
-            return "Discarded the saved tokens that were not working yet";
+            return "Tokens: " + String.join(", ", tokens.list());
         }
         if (args.size() >= 3 && args.getFirst().equals("phrase")) {
             String phrase = String.join(" ", args.subList(2, args.size()));
@@ -287,7 +264,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }
         if (name != null && args.getFirst().equals("remove")) {
             // only clean up after a token that exists, the name could be anything (like ../tokens)
-            boolean known = tokens.exists(name) && tokens.waiting().isEmpty();
+            boolean known = tokens.exists(name);
             try {
                 if (!tokens.remove(name)) {
                     return "There is no token with that name";
@@ -304,7 +281,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             }
             return "Removed, it does not work anymore";
         }
-        return "aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list | approve | discard>";
+        return "aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list>";
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

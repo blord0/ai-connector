@@ -36,10 +36,8 @@ final class Tokens {
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     /** Name to hash. Replaced as a whole, so it can be read from any thread. */
     private volatile Map<String, Entry> hashes = Map.of();
-    /** Tokens from a file that others could have changed. They do not work until the console approves them. */
-    private volatile Map<String, Entry> waiting = Map.of();
 
-    Tokens(Path file, boolean trusted) throws IOException {
+    Tokens(Path file) throws IOException {
         this.file = file;
         if (Files.exists(file)) {
             Map<String, Entry> saved = gson.fromJson(Files.readString(file), new TypeToken<Map<String, Entry>>() {
@@ -58,11 +56,7 @@ final class Tokens {
                     throw new IllegalStateException(file + " has clashing phrases: " + name + " and " + other);
                 }
             }));
-            if (trusted) {
-                hashes = Map.copyOf(saved);
-            } else {
-                waiting = Map.copyOf(saved);
-            }
+            hashes = Map.copyOf(saved);
         }
     }
 
@@ -108,7 +102,6 @@ final class Tokens {
 
     /** Changes the phrase right away. */
     synchronized boolean setPhrase(String name, String phrase) throws IOException {
-        needDecision();
         if (!hashes.containsKey(name)) {
             return false;
         }
@@ -125,17 +118,8 @@ final class Tokens {
         return entry == null ? name : entry.phrase();
     }
 
-    private void needDecision() {
-        if (!waiting.isEmpty()) {
-            throw new IllegalStateException("approve or discard the saved tokens first");
-        }
-    }
-
     /** Makes a token and returns it. This is the only time it can be seen. Null if the name is taken. */
     synchronized String add(String name, String phrase) throws IOException {
-        if (!waiting.isEmpty()) {
-            throw new IllegalStateException("approve or discard the saved tokens first");
-        }
         if (hashes.keySet().stream().anyMatch(name::equalsIgnoreCase)) {
             return null;
         }
@@ -151,9 +135,6 @@ final class Tokens {
 
     /** Removes a token. It stops working right away. */
     synchronized boolean remove(String name) throws IOException {
-        if (!waiting.isEmpty()) {
-            throw new IllegalStateException("approve or discard the saved tokens first");
-        }
         Map<String, Entry> changed = new TreeMap<>(hashes);
         if (changed.remove(name) == null) {
             return false;
@@ -172,32 +153,9 @@ final class Tokens {
         return describe(hashes);
     }
 
-    List<String> waiting() {
-        return describe(waiting);
-    }
-
     /** The start of the hash, which is safe to show. */
     String id(String name) {
         return hashes.get(name).hash().substring(0, ID_LENGTH);
-    }
-
-    /** Lets the waiting tokens work until the server stops. */
-    synchronized void approve() {
-        needWaiting();
-        hashes = waiting;
-        waiting = Map.of();
-    }
-
-    private void needWaiting() {
-        if (waiting.isEmpty()) {
-            throw new IllegalStateException("there are no tokens waiting for approval");
-        }
-    }
-
-    synchronized void discard() throws IOException {
-        needWaiting();
-        waiting = Map.of();
-        save(Map.of());
     }
 
     private static List<String> describe(Map<String, Entry> tokens) {

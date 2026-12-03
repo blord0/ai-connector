@@ -21,8 +21,8 @@ import java.util.concurrent.TimeUnit;
 /** The tokens and the TLS certificate. The certificate is made on the first start. */
 record Credentials(Path folder, Tokens tokens, String fingerprint, SSLContext tls) {
 
-    static Credentials loadOrCreate(PrivateFolder privateFolder) throws Exception {
-        Path folder = privateFolder.path();
+    static Credentials loadOrCreate(Path folder) throws Exception {
+        Files.createDirectories(folder);
         Path passwordFile = folder.resolve("keystore-password.txt");
         String password = secret(passwordFile);
         Path keystore = folder.resolve("keystore.p12");
@@ -38,7 +38,7 @@ record Credentials(Path folder, Tokens tokens, String fingerprint, SSLContext tl
         SSLContext tls = SSLContext.getInstance("TLS");
         tls.init(keys.getKeyManagers(), null, null);
         byte[] hash = MessageDigest.getInstance("SHA-256").digest(store.getCertificate("connector").getEncoded());
-        return new Credentials(folder, new Tokens(folder.resolve("tokens.json"), privateFolder.outside()), HexFormat.of().formatHex(hash), tls);
+        return new Credentials(folder, new Tokens(folder.resolve("tokens.json")), HexFormat.of().formatHex(hash), tls);
     }
 
     /** Makes a token and the file its owner connects with. Returns null if the name is taken. */
