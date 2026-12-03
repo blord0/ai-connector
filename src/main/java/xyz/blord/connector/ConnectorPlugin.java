@@ -2,6 +2,7 @@ package xyz.blord.connector;
 
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import org.bukkit.Bukkit;
@@ -32,6 +33,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -153,10 +155,14 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
         List<String> options = List.of();
         if (args.length == 1) {
-            options = List.of("add", "phrase", "remove", "disable", "enable", "list");
+            options = List.of("add", "edit", "phrase", "remove", "disable", "enable", "list");
         } else if (args.length == 2 && server != null && (args[0].equalsIgnoreCase("disable") || args[0].equalsIgnoreCase("enable"))) {
             boolean off = args[0].equalsIgnoreCase("enable");
             options = server.connected().stream().filter(name -> server.isDisabled(name) == off).toList();
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("edit")) {
+            options = List.of("color", "name");
+        } else if (args.length == 4 && args[0].equalsIgnoreCase("edit") && args[2].equalsIgnoreCase("color")) {
+            options = List.copyOf(NamedTextColor.NAMES.keys());
         }
         return options.stream().filter(option -> option.toLowerCase(Locale.ROOT).startsWith(typed)).toList();
     }
@@ -228,6 +234,39 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         });
     }
 
+    private String editToken(String name, String what, String value) throws IOException {
+        Tokens tokens = credentials.tokens();
+        if (what.equals("color") || what.equals("colour")) {
+            String color = value.toLowerCase(Locale.ROOT);
+            return tokens.setColor(name, color) ? name + " is now shown in " + color : "There is no token with that name";
+        }
+        if (!what.equals("name")) {
+            return "aiconnector edit <name> <color|name> <value>";
+        }
+        boolean off = server != null && server.isDisabled(name);
+        boolean renamed = tokens.rename(name, value, () -> {
+            if (server != null) {
+                server.forget(value); // nothing said before is for the new name
+                if (off) {
+                    server.setDisabled(value, true);
+                }
+            }
+        });
+        if (!renamed) {
+            return "There is no token with that name";
+        }
+        areas.releaseAll(name);
+        asked.remove(name);
+        if (server != null) {
+            server.forget(name);
+        }
+        if (Files.exists(credentials.connectionFile(name))) {
+            Files.move(credentials.connectionFile(name), credentials.connectionFile(value), StandardCopyOption.REPLACE_EXISTING);
+        }
+        getSLF4JLogger().info("{} was renamed to {} in the console", name, value);
+        return name + " is now called " + value + " and listens for \"" + tokens.phrase(value) + "\"";
+    }
+
     private String manageTokens(List<String> args) throws IOException {
         Tokens tokens = credentials.tokens();
         String name = args.size() == 2 ? args.get(1) : null;
@@ -238,6 +277,9 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             String phrase = String.join(" ", args.subList(2, args.size()));
             return tokens.setPhrase(args.get(1), phrase) ? args.get(1) + " now listens for \"" + phrase + "\""
                     : "There is no token with that name";
+        }
+        if (args.size() == 4 && args.getFirst().equals("edit")) {
+            return editToken(args.get(1), args.get(2), args.get(3));
         }
         if (args.size() >= 2 && Tokens.validName(args.get(1)) && args.getFirst().equals("add")) {
             name = args.get(1);
@@ -281,18 +323,20 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             }
             return "Removed, it does not work anymore";
         }
-        return "aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list>";
+        return "aiconnector <add <name> [phrase] | edit <name> <color|name> <value> | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list>";
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
         Player player = event.getPlayer();
         String text = PlainTextComponentSerializer.plainText().serialize(event.originalMessage());
+        // chat a player typed is async, chat a command or plugin made them say (like /sudo) is not
+        boolean forced = !event.isAsynchronous();
         // permissions can only be read safely on the main thread
         if (Bukkit.isPrimaryThread()) {
-            chat(player, text);
+            chat(player, text, forced);
         } else if (isEnabled()) {
-            Bukkit.getScheduler().runTask(this, () -> chat(player, text));
+            Bukkit.getScheduler().runTask(this, () -> chat(player, text, forced));
         }
     }
 
@@ -306,10 +350,17 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         add("quit", event.getPlayer(), "");
     }
 
-    /** Chat from players who may not talk is never stored or sent. */
-    private void chat(Player player, String text) {
+    /**
+     * Chat from players who may not talk is never stored or sent. Of forced chat only the fact that it
+     * happened is sent, so it can never count as the player asking for something.
+     */
+    private void chat(Player player, String text, boolean forced) {
         if (Permissions.hasNode(player, Permissions.TALK)) {
             String to = credentials.tokens().addressee(text);
+            if (forced) {
+                events.add("forced", player.getName(), player.getUniqueId().toString(), "", false, to);
+                return;
+            }
             if (to != null && (server == null || !server.isDisabled(to))) {
                 asked.computeIfAbsent(to, name -> new HashMap<>()).put(player.getUniqueId(), System.currentTimeMillis());
             }
@@ -488,8 +539,9 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     /** As if the player had typed it, so the command checks their permissions by itself. */
     private String runAsPlayer(Player player, String command, String client, String who) {
         String line = Permissions.usable(player, command);
-        player.sendMessage(Component.text("[" + client + "] I can't tell if you're allowed to use /" + line.split("\\s+", 2)[0]
-                + ", so I'm running it as you. I can't see what it replies."));
+        player.sendMessage(Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
+                .append(Component.text("I can't tell if you're allowed to use /" + line.split("\\s+", 2)[0]
+                + ", so I'm running it as you. I can't see what it replies.", NamedTextColor.WHITE)));
         // other plugins can stop or change commands that players type
         PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, "/" + line);
         getServer().getPluginManager().callEvent(event);
@@ -506,6 +558,36 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             return FAILED_AS_PLAYER;
         }
         return RAN_AS_PLAYER;
+    }
+
+    /** The token's name as players see it, with a capital first letter. */
+    private static String shownName(String client) {
+        return client.isEmpty() ? client : Character.toUpperCase(client.charAt(0)) + client.substring(1);
+    }
+
+    /**
+     * Shows a chat message from a client, to one player or to everyone. The name in front is always the
+     * token's, and the text is shown as it is. Returns false if the player is not online.
+     */
+    boolean say(String client, String who, UUID to, String message, String color, BooleanSupplier stillAllowed)
+            throws Exception {
+        String shown = message.replaceAll("[\\p{Cntrl}\\u00a7]", " ");
+        NamedTextColor named = NamedTextColor.NAMES.value(color);
+        Component line = Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
+                .append(Component.text(shown, named == null ? NamedTextColor.WHITE : named));
+        return sync(stillAllowed, () -> {
+            Player player = to == null ? null : Bukkit.getPlayer(to);
+            if (to != null && player == null) {
+                return false;
+            }
+            if (player == null) {
+                Bukkit.getOnlinePlayers().forEach(p -> p.sendMessage(line));
+            } else {
+                player.sendMessage(line);
+            }
+            getSLF4JLogger().info("{} said to {}: {}", who, player == null ? "everyone" : player.getName(), shown);
+            return true;
+        });
     }
 
     Map<String, Object> status(String client, BooleanSupplier stillAllowed) throws Exception {

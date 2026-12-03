@@ -506,6 +506,29 @@ class RemoteServer(Server):
             out += [re.sub('\u00a7.', '', x) for x in r]
         return out
 
+    def say(self, text, to='@a', color='white'):
+        """Lets the plugin show the message. Older plugins and other targets get it as a tellraw command."""
+        player = re.fullmatch(r'[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', to)
+        if to != '@a' and not player:
+            return super().say(text, to, color)
+        body = {'text': text, 'color': color}
+        if player:
+            body['to'] = to
+        code, data = self.request('POST', '/v1/say', body)
+        if code == 200:
+            return ''
+        try:
+            error = json.loads(data).get('error')
+        except (ValueError, AttributeError):
+            error = None
+        if code == 404 and error == 'no such route':
+            return super().say(text, to, color)
+        if code == 404:
+            return error
+        if code in (401, 403, 429):
+            raise SystemExit(f'connector refused: {error}')
+        raise ConnectorError(f'connector error {code}: {error}')
+
     def cmd_for(self, player, command):
         """Runs a command only if the player could run it themselves. Returns None if they may not."""
         if 'save-all' in command:
@@ -974,11 +997,20 @@ def watch_remote(server):
         after, session = r['last'], r['session']
         found = [(time.strftime('%H:%M:%S', time.localtime(e['time'] / 1000)), e['player'], e['text'], e.get('bypass') is True, e['uuid'])
                  for e in events if e['type'] == 'chat' and e.get('to') == server.agent()]
+        # chat the player did not type: only the plugin can tell, and it sends no text for it
+        forced = sorted({(e['uuid'], ''.join(c if c.isprintable() else '?' for c in e['player']))
+                         for e in events if e['type'] == 'forced' and e.get('to') == server.agent()})
+        for uuid, name in forced:
+            print(f'WARNING: a command or plugin made <{name}> {uuid} send a message to you. They did not type it, so it was ignored.')
         if found:
             report(server, found)
         write_json(path, {'last': after, 'session': session})
-        if found:
+        stopping = r.get('stopping', False)
+        if stopping:
+            print('WARNING: the server is shutting down. It has to be started again on its own machine.')
+        if found and not stopping:
             acknowledge(server, found)
+        if found or forced or stopping:
             return
     print('TIMEOUT no messages' + (' (server not reachable)' if down else ''))
 

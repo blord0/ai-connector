@@ -17,6 +17,8 @@ It only listens on the server's own machine by default, so use an SSH tunnel to 
 
 If an AI is acting up, `aiconnector disable <name>` turns it off without deleting its token. It stops getting chat and its commands get refused, until you do `aiconnector enable <name>` or restart the server. Chat from while it was off isn't sent to it later. Tab complete only shows the AIs that are connected right now
 
+`aiconnector edit <name> color <color>` changes the color of its name in chat (`gold`, `dark_red` or `#ff8800`, it's `aqua` to start with), and `aiconnector edit <name> name <new name>` renames it without making a new token
+
 All of that is kept in `plugins/AIConnector`, with the `.json`s in `connections`. So anyone who can upload files to your server can add themselves, but they could also just upload a plugin that gives them OP. The key for the encryption is in there too, so someone who can only read your files (like from a backup) could copy a `.json` you left there, or pretend to be your server if they can get in between
 
 Everything sent is encrypted. The `.json` has the server's fingerprint, so the AI's side can check it's talking to the right server before sending the token (`mc-attach` does). Wrong tokens get logged. Every command gets put in the server log, with whose token it was and the address it came from
@@ -39,6 +41,8 @@ When a plugin replaces one of Minecraft's commands (Essentials does this with `/
 
 The AI can download region files for backups and to check what it built. Set `allow-region-download` to `false` if you don't want that. See [ConnectorPlugin.java](src/main/java/xyz/blord/connector/ConnectorPlugin.java) for where it looks for them
 
+Chat that a player didn't actually type, like from `/sudo`, gets caught and the AI only gets told that it happened, so nobody can be made to ask it for stuff. A plugin that really wants to fake chat could still get around this.
+
 Chat sent while the AI isn't listening is kept (the last 2000 messages), so it can catch up later. It's lost if the server restarts though, but the AI's side can tell that something might be missing
 
 You can have multiple AIs attached at once, just give each one its own token. Each one has its own wakeup phrase, so you can say "claude do this" to one and "chat do that" to another. Set it with `aiconnector add <name> <phrase>` or change it later with `aiconnector phrase <name> <phrase>` (it's the name if you don't pick one). It won't let you pick one that has another one's phrase in it, and if a message has multiple phrases it goes to whoever's came first (so "claude, tell me in chat when you're done" only goes to claude). With `mc-attach` the token's name is also what shows in chat. They take turns running commands and share the same 30ms per tick, so more AIs doesn't mean more lag. Areas they keep loaded stay loaded until all of them are done. They don't know about each other though, so don't let two build in the same spot
@@ -60,11 +64,12 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `POST /v1/command` with `{"command": "..."}` | Runs a command and sends back what it said |
 | `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`). `asPlayer` says if it was run as them |
 | `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster. If you get less answers than commands, the rest didn't run |
+| `POST /v1/say` with `{"text": "...", "to": "uuid", "color": "gray"}` | Shows a chat message with your token's name in front. Leave out `to` to tell everyone |
 | `POST /v1/can` with `{"player": "uuid", "nodes": [], "commands": []}` | Checks what a player is allowed to do (up to 200 things). Commands are `yes`, `no` or `as-player` |
 | `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token) and sends back its `id`. Let go after 30 minutes without commands |
 | `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
 | `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
-| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones). `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403) |
+| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones). `forced` is chat that a command or plugin made a player say, which comes without its text. `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
 | `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
 
 </details>

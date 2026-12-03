@@ -48,6 +48,7 @@ final class ConnectorServer {
     private static final Set<String> KINDS = Set.of("region", "entities", "poi");
 
     private static final int MAX_BATCH = 2000;
+    private static final int MAX_MESSAGE = 2000;
     private static final int MAX_CHECKS = 200;
     private static final int MAX_REQUESTS = 32;
     private static final long MAX_REGION = 512L * 1024 * 1024;
@@ -101,7 +102,7 @@ final class ConnectorServer {
     }
 
     void stop() {
-        http.stop(0);
+        http.stop(2); // time to answer those waiting for events, so they hear about the shutdown
         threads.shutdownNow();
     }
 
@@ -164,6 +165,7 @@ final class ConnectorServer {
         switch (route) {
             case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange)));
             case "POST /v1/command" -> command(exchange, client);
+            case "POST /v1/say" -> say(exchange, client);
             case "POST /v1/can" -> can(exchange, client);
             case "POST /v1/load" -> load(exchange, client);
             case "POST /v1/loaded" -> loaded(exchange, client);
@@ -332,6 +334,25 @@ final class ConnectorServer {
         }
     }
 
+    private void say(HttpExchange exchange, String client) throws Exception {
+        JsonObject json = body(exchange);
+        if (json == null) {
+            return;
+        }
+        String message = text(json, "text");
+        if (message.isEmpty() || message.length() > MAX_MESSAGE) {
+            throw new IllegalArgumentException("bad text");
+        }
+        UUID to = json.has("to") ? uuid(json, "to") : null;
+        String color = json.has("color") ? text(json, "color") : "white";
+        String ip = exchange.getRemoteAddress().getAddress().getHostAddress();
+        if (plugin.say(client, client + " (" + ip + ")", to, message, color, still(exchange))) {
+            reply(exchange, 200, Map.of("sent", true));
+        } else {
+            error(exchange, 404, "that player is not online");
+        }
+    }
+
     private void command(HttpExchange exchange, String client) throws Exception {
         JsonObject json = body(exchange);
         if (json == null) {
@@ -396,9 +417,11 @@ final class ConnectorServer {
     /** Whether the token of this request still works. */
     private BooleanSupplier still(HttpExchange exchange) {
         String authorization = exchange.getRequestHeaders().getFirst("Authorization");
+        String client = credentials.tokens().owner(authorization);
         return () -> {
+            // a token that was renamed counts as another one, so what it started before stops
             String owner = credentials.tokens().owner(authorization);
-            return owner != null && !disabled.contains(owner);
+            return owner != null && owner.equals(client) && !disabled.contains(owner);
         };
     }
 
@@ -429,7 +452,7 @@ final class ConnectorServer {
                 "events", off ? List.of() : events.visible(client, batch.events()), "lostChat", off ? 0 : batch.lostChat(),
                 "now", System.currentTimeMillis(), "disabled", off,
                 "onlineMode", Bukkit.getOnlineMode(), "phrase", credentials.tokens().phrase(client),
-                "you", client));
+                "you", client, "stopping", events.closed())); // also told to those turned off
     }
 
     private void region(HttpExchange exchange) throws Exception {

@@ -7,7 +7,7 @@ softdepend: [LuckPerms, PermissionsEx, GroupManager, UltraPermissions, bPermissi
 commands:
   aiconnector:
     description: Manages who can connect (console only)
-    usage: 'aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list>'
+    usage: 'aiconnector <add <name> [phrase] | edit <name> <color|name> <value> | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list>'
 permissions:
   ai.*:
     description: Every AI permission

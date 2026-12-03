@@ -1,5 +1,7 @@
 package xyz.blord.connector;
 
+import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextColor;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
@@ -27,9 +29,13 @@ final class Tokens {
     /** Long enough that nobody can make another token with the same start. */
     private static final int ID_LENGTH = 32;
     private static final String PREFIX = "Bearer ";
+    private static final String DEFAULT_COLOR = "aqua";
 
-    /** Phrase is what players say to talk to the one with this token. */
-    private record Entry(String hash, String phrase) {
+    /** Phrase is what players say to talk to the one with this token. Color is that of its name in chat. */
+    private record Entry(String hash, String phrase, String color) {
+        Entry {
+            color = color == null ? DEFAULT_COLOR : color; // files from before there were colors
+        }
     }
 
     private final Path file;
@@ -40,14 +46,16 @@ final class Tokens {
     Tokens(Path file) throws IOException {
         this.file = file;
         if (Files.exists(file)) {
-            Map<String, Entry> saved = gson.fromJson(Files.readString(file), new TypeToken<Map<String, Entry>>() {
+            String text = Files.readString(file);
+            Map<String, Entry> saved = gson.fromJson(text, new TypeToken<Map<String, Entry>>() {
             }.getType());
             if (saved == null) {
                 throw new IOException(file + " is empty or broken");
             }
             for (Map.Entry<String, Entry> entry : saved.entrySet()) {
                 if (!validName(entry.getKey()) || entry.getValue() == null || entry.getValue().hash() == null
-                        || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validPhrase(entry.getValue().phrase())) {
+                        || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validPhrase(entry.getValue().phrase())
+                        || color(entry.getValue().color()) == null) {
                     throw new IOException(file + " was changed by something else");
                 }
             }
@@ -57,7 +65,62 @@ final class Tokens {
                 }
             }));
             hashes = Map.copyOf(saved);
+            if (!saved.isEmpty() && !text.contains("\"color\"")) {
+                save(saved); // so the color can be seen in the file
+            }
         }
+    }
+
+    /** A color by name, like gold, or as #rrggbb. Null if it is neither. */
+    static TextColor color(String color) {
+        return color.startsWith("#") ? color.length() == 7 ? TextColor.fromHexString(color) : null
+                : NamedTextColor.NAMES.value(color);
+    }
+
+    /** The color of a token's name, aqua if the token is gone. */
+    TextColor nameColor(String name) {
+        Entry entry = hashes.get(name);
+        return color(entry == null ? DEFAULT_COLOR : entry.color());
+    }
+
+    /** Changes the color right away. */
+    synchronized boolean setColor(String name, String color) throws IOException {
+        Entry entry = hashes.get(name);
+        if (entry == null) {
+            return false;
+        }
+        if (color(color) == null) {
+            throw new IllegalStateException("A color is a name like gold or dark_red, or #rrggbb");
+        }
+        Map<String, Entry> changed = new TreeMap<>(hashes);
+        changed.put(name, new Entry(entry.hash(), entry.phrase(), color));
+        save(changed);
+        return true;
+    }
+
+    /**
+     * Gives a token another name, it keeps working. A phrase that was just the name changes with it.
+     * beforeSwitch runs once nothing can refuse the new name anymore, but before the token has it.
+     */
+    synchronized boolean rename(String name, String newName, Runnable beforeSwitch) throws IOException {
+        Entry entry = hashes.get(name);
+        if (entry == null) {
+            return false;
+        }
+        if (!validName(newName)) {
+            throw new IllegalStateException("A name can have up to 32 letters, numbers and _ -");
+        }
+        if (name.equals(newName) || hashes.keySet().stream().anyMatch(n -> !n.equals(name) && n.equalsIgnoreCase(newName))) {
+            throw new IllegalStateException("There already is a token with that name");
+        }
+        String phrase = entry.phrase().equalsIgnoreCase(name) ? newName : entry.phrase();
+        checkPhrase(name, phrase);
+        Map<String, Entry> changed = new TreeMap<>(hashes);
+        changed.remove(name);
+        changed.put(newName, new Entry(entry.hash(), phrase, entry.color()));
+        beforeSwitch.run();
+        save(changed);
+        return true;
     }
 
     static boolean validName(String name) {
@@ -107,7 +170,7 @@ final class Tokens {
         }
         checkPhrase(name, phrase);
         Map<String, Entry> changed = new TreeMap<>(hashes);
-        changed.put(name, new Entry(changed.get(name).hash(), phrase));
+        changed.put(name, new Entry(changed.get(name).hash(), phrase, changed.get(name).color()));
         save(changed);
         return true;
     }
@@ -128,7 +191,7 @@ final class Tokens {
         new SecureRandom().nextBytes(bytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         Map<String, Entry> changed = new TreeMap<>(hashes);
-        changed.put(name, new Entry(hash(token), phrase));
+        changed.put(name, new Entry(hash(token), phrase, DEFAULT_COLOR));
         save(changed);
         return token;
     }
@@ -160,7 +223,7 @@ final class Tokens {
 
     private static List<String> describe(Map<String, Entry> tokens) {
         return new TreeMap<>(tokens).entrySet().stream()
-                .map(e -> e.getKey() + " (\"" + e.getValue().phrase() + "\") [" + e.getValue().hash().substring(0, ID_LENGTH) + "]").toList();
+                .map(e -> e.getKey() + " (\"" + e.getValue().phrase() + "\", " + e.getValue().color() + ") [" + e.getValue().hash().substring(0, ID_LENGTH) + "]").toList();
     }
 
     /** Whose token this is, or null if it is wrong. */

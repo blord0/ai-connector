@@ -86,6 +86,11 @@ final class EventLog {
         return list.stream().filter(e -> ranges.stream().noneMatch(h -> e.id() > h.from() && e.id() <= h.to())).toList();
     }
 
+    /** True once the server is shutting down. */
+    synchronized boolean closed() {
+        return closed;
+    }
+
     synchronized void close() {
         closed = true;
         notifyAll();
