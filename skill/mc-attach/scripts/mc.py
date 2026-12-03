@@ -8,7 +8,8 @@ Usage: python -I mc.py <name> <command> [args]      (python3 on Linux/macOS)
   status
   rcon [--for UUID] "cmd" ["cmd" ...]     --for: only runs what that player could run themselves
   can UUID [--node NODE ...] [--command "cmd" ...]   exit code 0 = yes to everything, 3 = no, 5 = only as the player
-  say "text" [--to PLAYER]
+  say "text" [--to PLAYER]   prints "sent", or NOT SENT and exit code 1
+  block X Y Z [X2 Y2 Z2]      what block is there (overworld, as of a save it makes first); a box gives counts
   discord "text"
   players                     who is online, with their UUIDs (remote only)
   watch [--owner UUID ...] [--offline-mode-confirmed]   waits for a chat message with the trigger word, prints it, exits
@@ -664,6 +665,30 @@ class RemoteServer(Server):
         raise SystemExit('a remote server cannot be started from here; start it on its own machine')
 
 
+def blocks(server, a, b=None):
+    """{(x, y, z): name} for one block or a box (at most 32768), from saved chunks of the overworld.
+    'unknown' where the chunk was never generated."""
+    b = b or a
+    lo = [min(a[i], b[i]) for i in range(3)]
+    hi = [max(a[i], b[i]) for i in range(3)]
+    if (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1) > 32768:
+        raise SystemExit('too big: at most 32768 blocks at once')
+    out = {}
+    for cx in range(lo[0] >> 4, (hi[0] >> 4) + 1):
+        for cz in range(lo[2] >> 4, (hi[2] >> 4) + 1):
+            chunk = server.chunk(cx, cz)
+            cols = columns(chunk) if chunk else None
+            for x in range(max(lo[0], cx * 16), min(hi[0], cx * 16 + 15) + 1):
+                for z in range(max(lo[2], cz * 16), min(hi[2], cz * 16 + 15) + 1):
+                    for y in range(lo[1], hi[1] + 1):
+                        if cols is None:
+                            out[(x, y, z)] = 'unknown'
+                        else:
+                            section = cols.get(y >> 4)
+                            out[(x, y, z)] = section[(y & 15) * 256 + (z & 15) * 16 + (x & 15)] if section else 'air'
+    return out
+
+
 def open_server(name):
     sv = Server(name)
     return RemoteServer(name) if sv.cfg.get('remote') else sv
@@ -1178,6 +1203,10 @@ def main():
     cn.add_argument('player')
     cn.add_argument('--node', action='append', default=[])
     cn.add_argument('--command', dest='lines', action='append', default=[])
+    bl = sub.add_parser('block')
+    for n in ('x', 'y', 'z'):
+        bl.add_argument(n, type=int)
+    bl.add_argument('to', type=int, nargs='*')
     s = sub.add_parser('say')
     s.add_argument('text')
     s.add_argument('--to', default='@a')
@@ -1293,10 +1322,24 @@ def main():
         if not all(r['nodes'].values()) or 'no' in r['commands'].values():
             sys.exit(3)
         sys.exit(5 if 'as-player' in r['commands'].values() else 0)
+    elif a.command == 'block':
+        if a.to and len(a.to) != 3:
+            raise SystemExit('give the other corner as X2 Y2 Z2')
+        if sv.running():
+            sv.save(wait=3) if isinstance(sv, RemoteServer) else sv.save(wait=30)
+        found = blocks(sv, (a.x, a.y, a.z), tuple(a.to) if a.to else None)
+        if len(found) == 1:
+            print(f'{a.x} {a.y} {a.z}:', next(iter(found.values())))
+        else:
+            counts = {}
+            for name in found.values():
+                counts[name] = counts.get(name, 0) + 1
+            print(', '.join(f'{n} {c}' for n, c in sorted(counts.items(), key=lambda kv: -kv[1])))
     elif a.command == 'say':
         reply = sv.say(a.text, to=a.to)
         if reply and reply.strip():
             sys.exit(f'NOT SENT: {reply.strip()}')       # tellraw is silent when it works
+        print('sent')
     elif a.command == 'discord':
         print('sent' if sv.discord(a.text) else 'not sent (not configured or failed)')
     elif a.command == 'watch':
