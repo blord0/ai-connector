@@ -101,6 +101,7 @@ sv.unload(boxes)
 - Chat comes from the plugin. Messages sent while not listening are kept, but are lost if the server restarts.
 - Pass on every `WARNING` line the listener prints: it means messages may be missing.
 - A 504 means the server is too busy and the command may still have run. Check before repeating it.
+- "you were turned off in the server console" means the server's owner typed `aiconnector disable` for you. Stop working on requests, tell the user, and keep the listener running so you notice when it is turned on again. Never look for a way around it.
 
 ## Detaching
 

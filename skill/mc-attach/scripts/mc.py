@@ -493,6 +493,8 @@ class RemoteServer(Server):
             try:
                 r = self.call('POST', '/v1/command', {'commands': group}, 120)['outputs']
             except (OSError, SystemExit) as e:
+                if 'turned off in the server console' in str(e):     # refused before anything of this group ran
+                    raise ConnectorError(f'{e} ({len(out)} of {len(commands)} commands ran)') from e
                 raise ConnectorError(f'{e} ({len(out)} of {len(commands)} commands surely ran, up to {len(group)} more may have)') from e
             empty = 0 if r else empty + 1
             if empty >= 3:
@@ -943,6 +945,7 @@ def watch_remote(server):
     began = time.time()
     end = began + 3300
     down = False
+    off = False
     while time.time() < end:
         first = after < 0
         try:
@@ -954,6 +957,10 @@ def watch_remote(server):
             continue
         server._phrase = r['phrase']                     # it may have been changed
         server._agent = r['you']
+        if r.get('disabled', False) != off:
+            off = r.get('disabled', False)
+            print('WARNING: you were turned off in the server console. You get no chat and commands are refused until it is turned on again.'
+                  if off else 'You were turned on again in the server console. Chat from while you were off is not sent.')
         server.check_online_mode(r['onlineMode'])        # every time, it may have changed in a restart
         events = r['events']
         if first and down:

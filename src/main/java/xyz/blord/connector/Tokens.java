@@ -164,6 +164,10 @@ final class Tokens {
     }
 
     /** Names with the start of each hash, to tell tokens apart. */
+    boolean exists(String name) {
+        return hashes.containsKey(name);
+    }
+
     List<String> list() {
         return describe(hashes);
     }

@@ -134,6 +134,23 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         return true;
     }
 
+    /** Only for the console. disable lists the connected agents that are on, enable the connected ones that are off. */
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
+        if (!(sender instanceof ConsoleCommandSender)) {
+            return List.of();
+        }
+        String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
+        List<String> options = List.of();
+        if (args.length == 1) {
+            options = List.of("add", "phrase", "remove", "disable", "enable", "list", "approve", "discard");
+        } else if (args.length == 2 && server != null && (args[0].equalsIgnoreCase("disable") || args[0].equalsIgnoreCase("enable"))) {
+            boolean off = args[0].equalsIgnoreCase("enable");
+            options = server.connected().stream().filter(name -> server.isDisabled(name) == off).toList();
+        }
+        return options.stream().filter(option -> option.toLowerCase(Locale.ROOT).startsWith(typed)).toList();
+    }
+
     /**
      * Commands typed in the console come through this event. Commands that plugins run as the console do not.
      * Plugins can fire the event themselves, so it also has to come from the code that reads the console. They can
@@ -229,6 +246,21 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             return file == null ? "There already is a token with that name"
                     : "Made " + file + " [" + tokens.id(name) + "], it listens for \"" + phrase + "\" - move it to the client privately, then delete it here";
         }
+        if (name != null && (args.getFirst().equals("disable") || args.getFirst().equals("enable"))) {
+            boolean off = args.getFirst().equals("disable");
+            if (server == null) {
+                return "The connector is not running";
+            }
+            if (!tokens.exists(name)) {
+                return "There is no token with that name";
+            }
+            if (!server.setDisabled(name, off)) {
+                return name + " already is " + (off ? "turned off" : "turned on");
+            }
+            getSLF4JLogger().info("{} was turned {} in the console", name, off ? "off" : "on");
+            return off ? name + " is turned off until the server stops: it gets no chat and its commands are refused"
+                    : name + " is turned on again. Chat from while it was off is not sent to it";
+        }
         if (name != null && args.getFirst().equals("remove")) {
             try {
                 if (!tokens.remove(name)) {
@@ -237,11 +269,14 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             } finally {
                 areas.releaseAll(name);
                 asked.remove(name);
+                if (server != null) {
+                    server.forget(name);
+                }
                 Files.deleteIfExists(credentials.connectionFile(name));
             }
             return "Removed, it does not work anymore";
         }
-        return "aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | list | approve | discard>";
+        return "aiconnector <add <name> [phrase] | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list | approve | discard>";
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

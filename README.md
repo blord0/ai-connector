@@ -15,6 +15,8 @@ It only listens on the server's own machine by default, so use an SSH tunnel to 
 
 **Anyone with one of those files can run any command on your server, so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one. These only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
 
+If an AI is acting up, `aiconnector disable <name>` turns it off without deleting its token. It stops getting chat and its commands get refused, until you do `aiconnector enable <name>` or restart the server. Chat from while it was off isn't sent to it later. Tab complete only shows the AIs that are connected right now
+
 All of that is kept outside the server folder (`.ai-connector` in the home folder of whoever runs the server), so people who can upload files to your server can't add themselves. Tokens put in `plugins/AIConnector` are ignored. If there's nowhere outside the server folder (a lot of hosts are like this), you have to check the list and do `aiconnector approve` in the console every time the server starts (or `aiconnector discard` if you don't recognise one). The tokens are in `plugins/AIConnector/untrusted` then, so people who can read your files could copy the `.json`s if you leave them there. You can pick the folder with `-Daiconnector.secrets=<folder>` in your start command. This can't stop someone who can upload plugins though, since a plugin can do anything
 
 Everything sent is encrypted. The `.json` has the server's fingerprint, so the AI's side can check it's talking to the right server before sending the token (`mc-attach` does). Wrong tokens get logged. Every command gets put in the server log, with whose token it was and the address it came from
@@ -60,7 +62,7 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token) and sends back its `id`. Let go after 30 minutes without commands |
 | `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
 | `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
-| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones). `to` is the name of the token that the message is for |
+| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones). `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403) |
 | `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
 
 </details>

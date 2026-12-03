@@ -65,6 +65,10 @@ final class ConnectorServer {
     private final Map<String, Failures> failures = new ConcurrentHashMap<>();
     private final Gson gson = new GsonBuilder().serializeNulls().create();
     private final Map<String, Semaphore> open = new ConcurrentHashMap<>();
+    /** When each token last asked for something, to tell which agents are connected. */
+    private final Map<String, Long> seen = new ConcurrentHashMap<>();
+    /** Tokens turned off in the console until the server stops: they get nothing, but stay connected. */
+    private final Set<String> disabled = ConcurrentHashMap.newKeySet();
     private final Semaphore downloads = new Semaphore(2);
     private long lastFailureLog;
     private int unloggedFailures;
@@ -113,6 +117,7 @@ final class ConnectorServer {
             if (client == null) {
                 return;
             }
+            seen.put(client, System.currentTimeMillis());
             Semaphore requests = open.computeIfAbsent(client, name -> new Semaphore(MAX_REQUESTS));
             if (!requests.tryAcquire()) {
                 error(exchange, 503, "too many requests at once");
@@ -138,7 +143,7 @@ final class ConnectorServer {
                 return;
             }
             if (e.getCause() instanceof CancellationException) {
-                error(exchange, 401, "the token was removed");
+                error(exchange, 401, "the token was removed or turned off");
                 return;
             }
             plugin.getSLF4JLogger().warn("Request failed", e);
@@ -151,6 +156,11 @@ final class ConnectorServer {
 
     private void route(HttpExchange exchange, String client) throws Exception {
         String route = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+        // events still answer (with nothing), so its listener keeps running and it shows up for enable
+        if (disabled.contains(client) && !route.equals("GET /v1/events")) {
+            error(exchange, 403, "you were turned off in the server console");
+            return;
+        }
         switch (route) {
             case "GET /v1/status" -> reply(exchange, 200, plugin.status(client));
             case "POST /v1/command" -> command(exchange, client);
@@ -350,9 +360,33 @@ final class ConnectorServer {
     }
 
     /** Whether the token of this request still works. */
+    /** Agents that asked for something in the last minute. Their listeners ask every 25 seconds. */
+    List<String> connected() {
+        long since = System.currentTimeMillis() - 60_000;
+        return seen.entrySet().stream().filter(e -> e.getValue() >= since && credentials.tokens().exists(e.getKey()))
+                .map(Map.Entry::getKey).sorted().toList();
+    }
+
+    boolean isDisabled(String client) {
+        return disabled.contains(client);
+    }
+
+    /** Returns false if it already was. */
+    boolean setDisabled(String client, boolean off) {
+        return off ? disabled.add(client) : disabled.remove(client);
+    }
+
+    void forget(String client) {
+        disabled.remove(client);
+        seen.remove(client);
+    }
+
     private BooleanSupplier still(HttpExchange exchange) {
         String authorization = exchange.getRequestHeaders().getFirst("Authorization");
-        return () -> credentials.tokens().owner(authorization) != null;
+        return () -> {
+            String owner = credentials.tokens().owner(authorization);
+            return owner != null && !disabled.contains(owner);
+        };
     }
 
     private static String clean(String command) {
@@ -375,8 +409,12 @@ final class ConnectorServer {
         if (authorize(exchange) == null) {
             return; // the token was removed while waiting
         }
-        reply(exchange, 200, Map.of("session", events.session, "last", batch.last(), "events", batch.events(),
-                "lostChat", batch.lostChat(), "now", System.currentTimeMillis(),
+        seen.put(client, System.currentTimeMillis());
+        // what is said while turned off is skipped for good, it is not sent later
+        boolean off = disabled.contains(client);
+        reply(exchange, 200, Map.of("session", events.session, "last", batch.last(),
+                "events", off ? List.of() : batch.events(), "lostChat", off ? 0 : batch.lostChat(),
+                "now", System.currentTimeMillis(), "disabled", off,
                 "onlineMode", Bukkit.getOnlineMode(), "phrase", credentials.tokens().phrase(client),
                 "you", client));
     }
