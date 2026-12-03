@@ -42,6 +42,8 @@ final class Tokens {
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     /** Name to hash. Replaced as a whole, so it can be read from any thread. */
     private volatile Map<String, Entry> hashes = Map.of();
+    /** Name to precompiled phrase pattern, kept in sync with {@link #hashes}. */
+    private volatile Map<String, Pattern> patterns = Map.of();
 
     Tokens(Path file) throws IOException {
         this.file = file;
@@ -54,7 +56,7 @@ final class Tokens {
             }
             for (Map.Entry<String, Entry> entry : saved.entrySet()) {
                 if (!validName(entry.getKey()) || entry.getValue() == null || entry.getValue().hash() == null
-                        || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validPhrase(entry.getValue().phrase())
+                        || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validStoredPhrase(entry.getValue().phrase())
                         || color(entry.getValue().color()) == null) {
                     throw new IOException(file + " was changed by something else");
                 }
@@ -64,9 +66,9 @@ final class Tokens {
                     throw new IllegalStateException(file + " has clashing phrases: " + name + " and " + other);
                 }
             }));
-            hashes = Map.copyOf(saved);
+            publish(saved);
             if (!saved.isEmpty() && !text.contains("\"color\"")) {
-                save(saved); // so the color can be seen in the file
+                writeFile(saved); // so the color can be seen in the file
             }
         }
     }
@@ -118,8 +120,9 @@ final class Tokens {
         Map<String, Entry> changed = new TreeMap<>(hashes);
         changed.remove(name);
         changed.put(newName, new Entry(entry.hash(), phrase, entry.color()));
+        writeFile(changed);
         beforeSwitch.run();
-        save(changed);
+        publish(changed);
         return true;
     }
 
@@ -128,22 +131,43 @@ final class Tokens {
     }
 
     static boolean validPhrase(String phrase) {
-        return phrase != null && phrase.length() <= 32 && phrase.matches("[\\p{L}\\p{N}_'-]+( [\\p{L}\\p{N}_'-]+)*");
+        return validStoredPhrase(phrase)
+                && phrase.codePoints().anyMatch(Character::isLetterOrDigit);
+    }
+
+    private static boolean validStoredPhrase(String phrase) {
+        return phrase != null && phrase.length() <= 32
+                && phrase.matches("[\\p{L}\\p{N}_'-]+( [\\p{L}\\p{N}_'-]+)*");
+    }
+
+    private static Pattern phrasePattern(String phrase) {
+        return Pattern.compile("(?<!\\w)(?<!\\w-)" + Pattern.quote(phrase.toLowerCase(Locale.ROOT)) + "(?!\\w|-\\w)",
+                Pattern.UNICODE_CHARACTER_CLASS);
+    }
+
+    private static Map<String, Pattern> compilePatterns(Map<String, Entry> entries) {
+        Map<String, Pattern> compiled = new TreeMap<>();
+        entries.forEach((name, entry) -> compiled.put(name, phrasePattern(entry.phrase())));
+        return Map.copyOf(compiled);
     }
 
     /** Where the phrase is said as its own words, or -1. "bob" is not in "bobby" or "bob-2". */
     private static int find(String said, String phrase) {
-        Matcher matcher = Pattern.compile("(?<!\\w)(?<!\\w-)" + Pattern.quote(phrase.toLowerCase(Locale.ROOT)) + "(?!\\w|-\\w)",
-                Pattern.UNICODE_CHARACTER_CLASS).matcher(said.toLowerCase(Locale.ROOT));
+        return find(said.toLowerCase(Locale.ROOT), phrasePattern(phrase));
+    }
+
+    private static int find(String lowerSaid, Pattern pattern) {
+        Matcher matcher = pattern.matcher(lowerSaid);
         return matcher.find() ? matcher.start() : -1;
     }
 
     /** Whose message this is: the one whose phrase comes first. Null if there is no phrase in it. */
     String addressee(String said) {
+        String lower = said.toLowerCase(Locale.ROOT);
         String first = null;
         int start = Integer.MAX_VALUE;
-        for (Map.Entry<String, Entry> entry : hashes.entrySet()) {
-            int found = find(said, entry.getValue().phrase());
+        for (Map.Entry<String, Pattern> entry : patterns.entrySet()) {
+            int found = find(lower, entry.getValue());
             if (found >= 0 && found < start) {
                 start = found;
                 first = entry.getKey();
@@ -202,8 +226,8 @@ final class Tokens {
         if (changed.remove(name) == null) {
             return false;
         }
-        hashes = Map.copyOf(changed); // first, so it stops working even if saving fails
-        save(changed);
+        publish(changed); // first, so it stops working even if saving fails
+        writeFile(changed);
         return true;
     }
 
@@ -231,10 +255,17 @@ final class Tokens {
         if (authorization == null || !authorization.startsWith(PREFIX)) {
             return null;
         }
-        byte[] given = hash(authorization.substring(PREFIX.length())).getBytes(StandardCharsets.US_ASCII);
+        return ownerByHash(hash(authorization.substring(PREFIX.length())).getBytes(StandardCharsets.US_ASCII));
+    }
+
+    /** Whose token hash this is, or null if it is null or wrong. */
+    String ownerByHash(byte[] givenHashAscii) {
+        if (givenHashAscii == null) {
+            return null;
+        }
         String owner = null;
         for (Map.Entry<String, Entry> entry : hashes.entrySet()) {
-            if (MessageDigest.isEqual(given, entry.getValue().hash().getBytes(StandardCharsets.US_ASCII))) {
+            if (MessageDigest.isEqual(givenHashAscii, entry.getValue().hash().getBytes(StandardCharsets.US_ASCII))) {
                 owner = entry.getKey();
             }
         }
@@ -242,6 +273,11 @@ final class Tokens {
     }
 
     private void save(Map<String, Entry> changed) throws IOException {
+        writeFile(changed);
+        publish(changed);
+    }
+
+    private void writeFile(Map<String, Entry> changed) throws IOException {
         Path unfinished = file.resolveSibling(file.getFileName() + ".tmp");
         Credentials.write(unfinished, gson.toJson(changed));
         try {
@@ -249,10 +285,14 @@ final class Tokens {
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(unfinished, file, StandardCopyOption.REPLACE_EXISTING);
         }
+    }
+
+    private void publish(Map<String, Entry> changed) {
+        patterns = compilePatterns(changed);
         hashes = Map.copyOf(changed);
     }
 
-    private static String hash(String token) {
+    static String hash(String token) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(token.getBytes(StandardCharsets.UTF_8)));

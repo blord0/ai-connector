@@ -12,11 +12,13 @@ import com.sun.net.httpserver.HttpsServer;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
+import org.bukkit.plugin.IllegalPluginAccessException;
 
 import javax.net.ssl.SSLParameters;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -82,8 +84,9 @@ final class ConnectorServer {
         this.allowedIps = allowedIps.stream().map(InetAddress::ofLiteral).collect(Collectors.toSet());
         this.regionDownload = regionDownload;
         // drop clients that connect and then send nothing
-        System.setProperty("sun.net.httpserver.maxReqTime", "15");
-        System.setProperty("jdk.httpserver.maxConnections", "128");
+        setDefaultProperty("sun.net.httpserver.maxReqTime", "15");
+        setDefaultProperty("jdk.httpserver.maxConnections", "128");
+        setDefaultProperty("sun.net.httpserver.nodelay", "true");
         http = HttpsServer.create(new InetSocketAddress(bind, port), 0);
         http.setHttpsConfigurator(new HttpsConfigurator(credentials.tls()) {
             @Override
@@ -113,8 +116,9 @@ final class ConnectorServer {
     }
 
     private void route(HttpExchange exchange) {
+        String client = null;
         try {
-            String client = authorize(exchange);
+            client = authorize(exchange);
             if (client == null) {
                 return;
             }
@@ -129,9 +133,17 @@ final class ConnectorServer {
             } finally {
                 requests.release();
             }
-        } catch (InterruptedException | CancellationException e) {
-            Thread.currentThread().interrupt();
+        } catch (CancellationException e) {
+            if (client != null && disabled.contains(client)) {
+                error(exchange, 403, "you were turned off in the server console");
+            } else {
+                error(exchange, 401, "the token was removed or turned off");
+            }
+        } catch (InterruptedException e) {
             error(exchange, 503, "the server is stopping; the command may or may not have run");
+            Thread.currentThread().interrupt();
+        } catch (IllegalPluginAccessException e) {
+            error(exchange, 503, "the server is stopping");
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException | JsonParseException e) {
             error(exchange, 400, "bad request");
         } catch (TimeoutException e) {
@@ -144,7 +156,15 @@ final class ConnectorServer {
                 return;
             }
             if (e.getCause() instanceof CancellationException) {
-                error(exchange, 401, "the token was removed or turned off");
+                if (client != null && disabled.contains(client)) {
+                    error(exchange, 403, "you were turned off in the server console");
+                } else {
+                    error(exchange, 401, "the token was removed or turned off");
+                }
+                return;
+            }
+            if (e.getCause() instanceof IllegalPluginAccessException) {
+                error(exchange, 503, "the server is stopping");
                 return;
             }
             plugin.getSLF4JLogger().warn("Request failed", e);
@@ -163,7 +183,7 @@ final class ConnectorServer {
             return;
         }
         switch (route) {
-            case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange)));
+            case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange, client)));
             case "POST /v1/command" -> command(exchange, client);
             case "POST /v1/say" -> say(exchange, client);
             case "POST /v1/can" -> can(exchange, client);
@@ -171,7 +191,7 @@ final class ConnectorServer {
             case "POST /v1/loaded" -> loaded(exchange, client);
             case "POST /v1/unload" -> unload(exchange, client);
             case "GET /v1/events" -> events(exchange, client);
-            case "GET /v1/region" -> region(exchange);
+            case "GET /v1/region" -> region(exchange, client);
             default -> error(exchange, 404, "no such route");
         }
     }
@@ -192,13 +212,16 @@ final class ConnectorServer {
         }
         long now = System.currentTimeMillis();
         if (failures.size() > 10_000) {
-            failures.clear();
+            failures.entrySet().removeIf(e -> now - e.getValue().since() > BLOCK_MILLIS);
+            if (failures.size() > 10_000) {
+                failures.clear();
+            }
         }
         Failures past = failures.compute(ip, (key, old) -> old == null || now - old.since() > BLOCK_MILLIS
                 ? new Failures(1, now) : new Failures(old.count() + 1, old.since()));
         logWrongToken(ip, now);
         if (past.count() > MAX_FAILURES) {
-            error(exchange, 429, "too many wrong tokens, wait 5 minutes");
+            error(exchange, 429, "too many wrong tokens");
         } else {
             error(exchange, 401, "wrong token");
         }
@@ -267,7 +290,7 @@ final class ConnectorServer {
         }
         int x0 = number(json, "x0"), z0 = number(json, "z0"), x1 = number(json, "x1"), z1 = number(json, "z1");
         NamespacedKey key = NamespacedKey.fromString(json.has("world") ? text(json, "world") : "minecraft:overworld");
-        String id = plugin.sync(still(exchange), () -> {
+        String id = plugin.sync(still(exchange, client), () -> {
             World world = key == null ? null : Bukkit.getWorld(key);
             if (world == null) {
                 throw new IllegalArgumentException("no such world");
@@ -287,7 +310,7 @@ final class ConnectorServer {
             return;
         }
         String id = text(json, "id");
-        LoadedAreas.Progress progress = plugin.sync(still(exchange), () -> plugin.areas.progress(client, id));
+        LoadedAreas.Progress progress = plugin.sync(still(exchange, client), () -> plugin.areas.progress(client, id));
         if (progress == null) {
             error(exchange, 404, "no such area");
         } else {
@@ -301,7 +324,7 @@ final class ConnectorServer {
             return;
         }
         String id = text(json, "id");
-        if (plugin.sync(still(exchange), () -> plugin.areas.release(client, id))) {
+        if (plugin.sync(still(exchange, client), () -> plugin.areas.release(client, id))) {
             reply(exchange, 200, Map.of());
         } else {
             error(exchange, 404, "no such area");
@@ -316,17 +339,29 @@ final class ConnectorServer {
         return value;
     }
 
+    private static boolean flag(JsonObject json, String key) {
+        if (!json.has(key)) {
+            return false;
+        }
+        if (!json.get(key).isJsonPrimitive() || !json.get(key).getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException("bad " + key);
+        }
+        return json.get(key).getAsBoolean();
+    }
+
     private void can(HttpExchange exchange, String client) throws Exception {
         JsonObject json = body(exchange);
         if (json == null) {
             return;
         }
         List<String> nodes = texts(json, "nodes");
-        List<String> commands = texts(json, "commands");
+        List<String> commands = texts(json, "commands").stream().map(ConnectorServer::clean).toList();
         if (nodes.size() + commands.size() > MAX_CHECKS) {
             throw new IllegalArgumentException("too many");
         }
-        Map<String, Object> answer = plugin.can(client, uuid(json, "player"), nodes, commands, still(exchange));
+        boolean ignoreBypass = flag(json, "ignoreBypass");
+        Map<String, Object> answer = plugin.can(client, uuid(json, "player"), nodes, commands, ignoreBypass,
+                still(exchange, client));
         if (answer == null) {
             error(exchange, 404, "that player is not online");
         } else {
@@ -346,7 +381,7 @@ final class ConnectorServer {
         UUID to = json.has("to") ? uuid(json, "to") : null;
         String color = json.has("color") ? text(json, "color") : "white";
         String ip = exchange.getRemoteAddress().getAddress().getHostAddress();
-        if (plugin.say(client, client + " (" + ip + ")", to, message, color, still(exchange))) {
+        if (plugin.say(client, client + " (" + ip + ")", to, message, color, still(exchange, client))) {
             reply(exchange, 200, Map.of("sent", true));
         } else {
             error(exchange, 404, "that player is not online");
@@ -362,12 +397,13 @@ final class ConnectorServer {
         List<String> commands = (batch ? texts(json, "commands") : List.of(text(json, "command")))
                 .stream().map(ConnectorServer::clean).toList();
         UUID forPlayer = json.has("for") ? uuid(json, "for") : null;
+        boolean ignoreBypass = flag(json, "ignoreBypass");
         if (commands.isEmpty() || commands.size() > MAX_BATCH) {
             throw new IllegalArgumentException("bad number of commands");
         }
         String ip = exchange.getRemoteAddress().getAddress().getHostAddress();
-        List<String> outputs = plugin.runCommands(commands, forPlayer, client, client + " (" + ip + ")",
-                still(exchange));
+        List<String> outputs = plugin.runCommands(commands, forPlayer, ignoreBypass, client,
+                client + " (" + ip + ")", still(exchange, client));
         if (batch) {
             reply(exchange, 200, Map.of("outputs", outputs));
         } else if (outputs.isEmpty()) {
@@ -405,22 +441,38 @@ final class ConnectorServer {
             return false;
         }
         events.show(client); // first, so what was said until now is hidden before it gets anything
-        return disabled.remove(client);
+        boolean removed = disabled.remove(client);
+        events.wake();
+        return removed;
     }
 
     void forget(String client) {
         events.forget(client);
         disabled.remove(client);
         seen.remove(client);
+        open.remove(client);
+    }
+
+    private static void setDefaultProperty(String key, String value) {
+        if (System.getProperty(key) == null) {
+            System.setProperty(key, value);
+        }
+    }
+
+    private static byte[] bearerHash(HttpExchange exchange) {
+        String auth = exchange.getRequestHeaders().getFirst("Authorization");
+        if (auth == null || !auth.startsWith("Bearer ")) {
+            return null;
+        }
+        return Tokens.hash(auth.substring("Bearer ".length())).getBytes(StandardCharsets.US_ASCII);
     }
 
     /** Whether the token of this request still works. */
-    private BooleanSupplier still(HttpExchange exchange) {
-        String authorization = exchange.getRequestHeaders().getFirst("Authorization");
-        String client = credentials.tokens().owner(authorization);
+    private BooleanSupplier still(HttpExchange exchange, String client) {
+        byte[] tokenHash = bearerHash(exchange);
         return () -> {
             // a token that was renamed counts as another one, so what it started before stops
-            String owner = credentials.tokens().owner(authorization);
+            String owner = credentials.tokens().ownerByHash(tokenHash);
             return owner != null && owner.equals(client) && !disabled.contains(owner);
         };
     }
@@ -441,21 +493,29 @@ final class ConnectorServer {
         if (after > 0 && query.containsKey("session") && !query.get("session").equals(events.session)) {
             after = 0; // the server restarted, so the old id means nothing
         }
-        EventLog.Batch batch = events.after(after, wait * 1000);
-        if (authorize(exchange) == null) {
-            return; // the token was removed while waiting
+        byte[] tokenHash = bearerHash(exchange);
+        boolean addressedOnly = "1".equals(query.get("addressed"));
+        boolean wasOff = disabled.contains(client);
+        EventLog.Batch batch = events.after(after, wait * 1000, addressedOnly ? client : null, () -> {
+            String cur = credentials.tokens().ownerByHash(tokenHash);
+            return cur == null || !cur.equals(client) || disabled.contains(cur) != wasOff;
+        });
+        String current = credentials.tokens().ownerByHash(tokenHash);
+        if (current == null) {
+            error(exchange, 401, "the token was removed");
+            return;
         }
-        seen.put(client, System.currentTimeMillis());
+        seen.put(current, System.currentTimeMillis());
         // what is said while turned off is skipped for good, also if the agent was not listening then
-        boolean off = disabled.contains(client);
+        boolean off = disabled.contains(current);
         reply(exchange, 200, Map.of("session", events.session, "last", batch.last(),
-                "events", off ? List.of() : events.visible(client, batch.events()), "lostChat", off ? 0 : batch.lostChat(),
+                "events", off ? List.of() : events.visible(current, batch.events()), "lostChat", off ? 0 : batch.lostChat(),
                 "now", System.currentTimeMillis(), "disabled", off,
-                "onlineMode", Bukkit.getOnlineMode(), "phrase", credentials.tokens().phrase(client),
-                "you", client, "stopping", events.closed())); // also told to those turned off
+                "onlineMode", Bukkit.getOnlineMode(), "phrase", credentials.tokens().phrase(current),
+                "you", current, "stopping", events.closed())); // also told to those turned off
     }
 
-    private void region(HttpExchange exchange) throws Exception {
+    private void region(HttpExchange exchange, String client) throws Exception {
         Map<String, String> query = query(exchange);
         String kind = query.getOrDefault("kind", "region");
         if (!regionDownload || !KINDS.contains(kind)) {
@@ -465,7 +525,7 @@ final class ConnectorServer {
         String world = query.getOrDefault("world", "minecraft:overworld");
         int x = Integer.parseInt(query.get("x")), z = Integer.parseInt(query.get("z"));
         boolean big = "1".equals(query.get("big"));
-        BooleanSupplier still = still(exchange);
+        BooleanSupplier still = still(exchange, client);
         Path file = plugin.sync(still, () -> plugin.regionFile(world, kind, x, z, big));
         if (file == null) {
             error(exchange, 404, "no such region");
@@ -474,8 +534,7 @@ final class ConnectorServer {
         downloads.acquire(); // the whole file is kept in memory
         try {
             if (!still.getAsBoolean()) {
-                error(exchange, 401, "the token was removed or turned off");
-                return;
+                throw new CancellationException(); // answered like any other removed or turned off token
             }
             send(exchange, file);
         } finally {
@@ -521,12 +580,13 @@ final class ConnectorServer {
 
     private static Map<String, String> query(HttpExchange exchange) {
         Map<String, String> values = new HashMap<>();
-        String raw = exchange.getRequestURI().getQuery();
+        String raw = exchange.getRequestURI().getRawQuery();
         if (raw != null) {
             for (String part : raw.split("&")) {
                 int i = part.indexOf('=');
                 if (i > 0) {
-                    values.put(part.substring(0, i), part.substring(i + 1));
+                    values.put(URLDecoder.decode(part.substring(0, i), StandardCharsets.UTF_8),
+                            URLDecoder.decode(part.substring(i + 1), StandardCharsets.UTF_8));
                 }
             }
         }

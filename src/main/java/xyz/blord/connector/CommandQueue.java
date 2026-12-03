@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
@@ -37,6 +38,10 @@ final class CommandQueue {
         boolean finished() {
             if (!result.isDone() && outputs.size() < steps.size() && !stop && stillAllowed.getAsBoolean()) {
                 return false;
+            }
+            if (!result.isDone() && !stillAllowed.getAsBoolean() && outputs.isEmpty()) {
+                result.completeExceptionally(new CancellationException("the token was removed or turned off"));
+                return true;
             }
             result.complete(outputs);
             return true;

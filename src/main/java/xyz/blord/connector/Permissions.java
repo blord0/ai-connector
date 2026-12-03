@@ -73,20 +73,17 @@ final class Permissions {
         return false;
     }
 
-    /** Operators have every node, unless it was set to false for them. */
+    /** Checks a permission node using Bukkit's effective permissions (respecting OP defaults and permission plugins). */
     static boolean hasNode(Player player, String node) {
-        if (player.isPermissionSet(node)) {
-            return player.hasPermission(node);
-        }
-        return player.isOp() || player.hasPermission(node);
+        return player.hasPermission(node);
     }
 
     /** Whether a command may be run for the player. Always with ai.bypass, except for managing tokens. */
-    static Answer canRun(Player player, String commandLine) {
+    static Answer canRun(Player player, String commandLine, boolean ignoreBypass) {
         if (isOwnCommand(commandLine)) {
             return Answer.NO; // only the console, whatever permissions someone has
         }
-        if (hasNode(player, BYPASS)) {
+        if (!ignoreBypass && hasNode(player, BYPASS)) {
             return Answer.YES;
         }
         String line = clean(commandLine);
@@ -98,7 +95,7 @@ final class Permissions {
             String[] words = part.strip().split("\\s+");
             Command command = Bukkit.getCommandMap().getCommand(words[0].toLowerCase(Locale.ROOT));
             plugin |= command != null && !isVanilla(command);
-            Answer one = either(player, words, parts.length > 1);
+            Answer one = either(player, words);
             if (one == Answer.NO) {
                 return Answer.NO;
             }
@@ -117,24 +114,24 @@ final class Permissions {
      * Then a permission for either of the two is enough, whichever name was used. Two plugins' commands never count
      * for each other.
      */
-    private static Answer either(Player player, String[] words, boolean chained) {
+    private static Answer either(Player player, String[] words) {
         String name = words[0].toLowerCase(Locale.ROOT);
-        Answer answer = one(player, words, chained);
+        Answer answer = one(player, words);
         String other = twin(name);
         if (answer == Answer.YES || other == null) {
             return answer;
         }
         String[] twinWords = words.clone();
         twinWords[0] = other;
-        Answer second = one(player, twinWords, chained);
+        Answer second = one(player, twinWords);
         if (second == Answer.YES || answer == Answer.AS_PLAYER || second == Answer.AS_PLAYER) {
             return second == Answer.YES ? Answer.YES : Answer.AS_PLAYER;
         }
         return Answer.NO;
     }
 
-    /** One command of a line. A plugin's command inside an execute chain can't be checked, so it is run as the player. */
-    private static Answer one(Player player, String[] words, boolean chained) {
+    /** One command of a line. Non-vanilla plugin commands always run as the player unless ai.bypass is set. */
+    private static Answer one(Player player, String[] words) {
         Command command = Bukkit.getCommandMap().getCommand(words[0].toLowerCase(Locale.ROOT));
         if (command == null || !command.testPermissionSilent(player)) {
             return Answer.NO;
@@ -142,9 +139,8 @@ final class Permissions {
         if (isVanilla(command)) {
             return inside(player, command, words);
         }
-        Answer answer = command instanceof PluginIdentifiableCommand owned
+        return command instanceof PluginIdentifiableCommand owned
                 ? fits(player, owned.getPlugin(), command, words) : Answer.AS_PLAYER;
-        return answer == Answer.YES && chained ? Answer.AS_PLAYER : answer;
     }
 
     /**
@@ -173,7 +169,7 @@ final class Permissions {
                     first = false;
                 }
             }
-            return Answer.YES;
+            return first ? Answer.AS_PLAYER : Answer.YES; // nothing was read, so nothing was checked
         } catch (ReflectiveOperationException | RuntimeException e) {
             JavaPlugin.getPlugin(ConnectorPlugin.class).getSLF4JLogger().warn("Could not check {}", words[0], e);
             return Answer.AS_PLAYER;
@@ -190,6 +186,39 @@ final class Permissions {
         Command command = Bukkit.getCommandMap().getCommand(name);
         Command twin = Bukkit.getCommandMap().getCommand(other);
         return command == null || twin == null || command == twin || isVanilla(command) == isVanilla(twin) ? null : other;
+    }
+
+    /**
+     * For running a line as the console on behalf of a player: if a part resolved to a plugin command that replaced a
+     * vanilla command (so permission came from its minecraft: twin), rewrites that part to the vanilla twin so the
+     * console runs the vanilla command instead of the plugin's replacement.
+     */
+    static String forConsole(Player player, String commandLine, boolean ignoreBypass) {
+        String line = clean(commandLine);
+        if (!ignoreBypass && hasNode(player, BYPASS)) {
+            return line;
+        }
+        // "run" only starts another command after these, anywhere else it is just text
+        boolean chains = line.split("\s+", 2)[0].toLowerCase(Locale.ROOT).matches("(minecraft:)?(execute|return)");
+        String[] parts = chains ? RUN.split(line) : new String[]{line};
+        boolean changed = false;
+        for (int i = 0; i < parts.length; i++) {
+            String[] words = parts[i].strip().split("\\s+", 2);
+            String name = words[0].toLowerCase(Locale.ROOT);
+            Command command = Bukkit.getCommandMap().getCommand(name);
+            String other = twin(name);
+            if (command != null && !isVanilla(command) && other != null && other.startsWith("minecraft:")) {
+                parts[i] = other + (words.length > 1 ? " " + words[1] : "");
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return line;
+        }
+        for (int i = 0; i < parts.length; i++) {
+            parts[i] = parts[i].strip();
+        }
+        return String.join(" run ", parts);
     }
 
     /**
@@ -225,8 +254,8 @@ final class Permissions {
 
     /**
      * Compares the command with every permission that is known for its plugin. "lp user Bob permission set" fits
-     * luckperms.user.permission.set. Yes only if the player has all that fit and all that are about this command,
-     * because plugins also check some inside the command.
+     * luckperms.user.permission.set. Fast-fails with NO when matching permissions exist and the player has none of
+     * them; otherwise returns AS_PLAYER so the plugin command runs as the player and checks itself.
      */
     private static Answer fits(Player player, Plugin plugin, Command command, String[] words) {
         String prefix = plugin.getName().toLowerCase(Locale.ROOT) + ".";
@@ -248,7 +277,6 @@ final class Permissions {
 
         boolean anyFits = false;
         boolean hasOne = false;
-        boolean hasAll = true;
         for (String node : known) {
             if (node.endsWith("*")) {
                 continue;
@@ -257,16 +285,12 @@ final class Permissions {
             if (path.length == 0) {
                 continue;
             }
-            boolean has = hasNode(player, node);
             boolean about = names.contains(path[0]);
             boolean fits = about ? inOrder(path, 1, args)
                     : !args.isEmpty() && path[0].equals(args.getFirst()) && inOrder(path, 0, args);
             if (fits) {
                 anyFits = true;
-                hasOne |= has;
-            }
-            if (fits || about) {
-                hasAll &= has; // others like essentials.gamemode.others may be checked inside
+                hasOne |= hasNode(player, node);
             }
         }
         if (!anyFits) {
@@ -275,7 +299,7 @@ final class Permissions {
         if (!hasOne) {
             return Answer.NO;
         }
-        return hasAll && !namesOthers(player, args) ? Answer.YES : Answer.AS_PLAYER;
+        return Answer.AS_PLAYER;
     }
 
     /** Adds a permission and everything below it. */
@@ -300,20 +324,5 @@ final class Permissions {
             }
         }
         return i == path.length;
-    }
-
-    /** Commands about other people usually need more, which cannot always be seen. */
-    private static boolean namesOthers(Player player, List<String> args) {
-        for (String arg : args) {
-            if (arg.contains("@") || arg.contains("*") || arg.equals("all") || arg.length() >= 32
-                    || arg.chars().filter(c -> c == '-').count() >= 4) { // a UUID, which can be short (0-0-0-9-1f)
-                return true;
-            }
-            if (!arg.equalsIgnoreCase(player.getName())
-                    && (Bukkit.getPlayer(arg) != null || Bukkit.getOfflinePlayerIfCached(arg) != null)) {
-                return true;
-            }
-        }
-        return false;
     }
 }

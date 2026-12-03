@@ -88,14 +88,21 @@ final class LoadedAreas {
                 continue;
             }
             loading++;
-            spot.world().getChunkAtAsync(spot.x(), spot.z()).whenComplete((chunk, error) -> {
+            try {
+                spot.world().getChunkAtAsync(spot.x(), spot.z()).whenComplete((chunk, error) -> {
+                    loading--;
+                    if (error != null || chunk == null) {
+                        area.failed = true;
+                    } else if (!area.released && plugin.isEnabled() && area.loaded.add(spot)
+                            && users.merge(spot, 1, Integer::sum) == 1) {
+                        spot.world().addPluginChunkTicket(spot.x(), spot.z(), plugin);
+                    }
+                });
+            } catch (RuntimeException e) {
                 loading--;
-                if (error != null) {
-                    area.failed = true;
-                } else if (!area.released && area.loaded.add(spot) && users.merge(spot, 1, Integer::sum) == 1) {
-                    spot.world().addPluginChunkTicket(spot.x(), spot.z(), plugin);
-                }
-            });
+                area.failed = true;
+                continue;
+            }
         }
     }
 
@@ -123,6 +130,11 @@ final class LoadedAreas {
 
     void releaseAll(String client) {
         releaseIf(a -> a.client.equals(client));
+    }
+
+    void releaseAll() {
+        waiting.clear();
+        releaseIf(a -> true);
     }
 
     void used(String client) {

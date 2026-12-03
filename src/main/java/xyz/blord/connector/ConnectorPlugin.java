@@ -3,6 +3,7 @@ package xyz.blord.connector;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextColor;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import org.bukkit.Bukkit;
@@ -95,7 +96,10 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         Bukkit.getScheduler().runTaskTimer(this, queue::tick, 1, 1);
         Bukkit.getScheduler().runTaskTimer(this, areas::tick, 1, 1);
         listenFirst();
-        Bukkit.getScheduler().runTaskTimer(this, areas::forgetOld, 1200, 1200);
+        Bukkit.getScheduler().runTaskTimer(this, () -> {
+            areas.forgetOld();
+            pruneAsked();
+        }, 1200, 1200);
         getSLF4JLogger().info("Listening on {}:{}", getConfig().getString("bind", "127.0.0.1"), port);
         if (credentials.tokens().list().isEmpty()) {
             getSLF4JLogger().info("Nobody can connect yet. Type in this console: aiconnector add <name>");
@@ -112,6 +116,9 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             config.load(getDataFolder().toPath().resolve("config.yml").toFile());
         } catch (InvalidConfigurationException e) {
             throw new IOException("config.yml can't be read: " + e.getMessage(), e);
+        }
+        if (!config.isInt("port") || config.getInt("port") < 1 || config.getInt("port") > 65535) {
+            throw new IOException("config.yml needs port between 1 and 65535");
         }
         if (!config.isList("allowed-ips")) {
             throw new IOException("config.yml needs allowed-ips, like [\"1.2.3.4\"] (or [] for any address)");
@@ -134,6 +141,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         events.close();
+        areas.releaseAll();
         if (server != null) {
             server.stop();
         }
@@ -149,7 +157,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     /** Only for the console. disable lists the connected agents that are on, enable the connected ones that are off. */
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
-        if (!(sender instanceof ConsoleCommandSender)) {
+        if (!(sender instanceof ConsoleCommandSender) || args.length == 0) {
             return List.of();
         }
         String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
@@ -161,7 +169,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             options = server.connected().stream().filter(name -> server.isDisabled(name) == off).toList();
         } else if (args.length == 3 && args[0].equalsIgnoreCase("edit")) {
             options = List.of("color", "name");
-        } else if (args.length == 4 && args[0].equalsIgnoreCase("edit") && args[2].equalsIgnoreCase("color")) {
+        } else if (args.length == 4 && args[0].equalsIgnoreCase("edit")
+                && (args[2].equalsIgnoreCase("color") || args[2].equalsIgnoreCase("colour"))) {
             options = List.copyOf(NamedTextColor.NAMES.keys());
         }
         return options.stream().filter(option -> option.toLowerCase(Locale.ROOT).startsWith(typed)).toList();
@@ -236,11 +245,12 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
 
     private String editToken(String name, String what, String value) throws IOException {
         Tokens tokens = credentials.tokens();
-        if (what.equals("color") || what.equals("colour")) {
+        String field = what.toLowerCase(Locale.ROOT);
+        if (field.equals("color") || field.equals("colour")) {
             String color = value.toLowerCase(Locale.ROOT);
             return tokens.setColor(name, color) ? name + " is now shown in " + color : "There is no token with that name";
         }
-        if (!what.equals("name")) {
+        if (!field.equals("name")) {
             return "aiconnector edit <name> <color|name> <value>";
         }
         boolean off = server != null && server.isDisabled(name);
@@ -260,8 +270,13 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         if (server != null) {
             server.forget(name);
         }
-        if (Files.exists(credentials.connectionFile(name))) {
-            Files.move(credentials.connectionFile(name), credentials.connectionFile(value), StandardCopyOption.REPLACE_EXISTING);
+        Path oldConnection = credentials.connectionFile(name);
+        if (Files.exists(oldConnection)) {
+            try {
+                Files.move(oldConnection, credentials.connectionFile(value), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                getSLF4JLogger().warn("Renamed {} to {}, but could not rename {}", name, value, oldConnection, e);
+            }
         }
         getSLF4JLogger().info("{} was renamed to {} in the console", name, value);
         return name + " is now called " + value + " and listens for \"" + tokens.phrase(value) + "\"";
@@ -269,19 +284,20 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
 
     private String manageTokens(List<String> args) throws IOException {
         Tokens tokens = credentials.tokens();
+        String sub = args.isEmpty() ? "" : args.getFirst().toLowerCase(Locale.ROOT);
         String name = args.size() == 2 ? args.get(1) : null;
-        if (args.equals(List.of("list"))) {
+        if (args.size() == 1 && sub.equals("list")) {
             return "Tokens: " + String.join(", ", tokens.list());
         }
-        if (args.size() >= 3 && args.getFirst().equals("phrase")) {
+        if (args.size() >= 3 && sub.equals("phrase")) {
             String phrase = String.join(" ", args.subList(2, args.size()));
             return tokens.setPhrase(args.get(1), phrase) ? args.get(1) + " now listens for \"" + phrase + "\""
                     : "There is no token with that name";
         }
-        if (args.size() == 4 && args.getFirst().equals("edit")) {
+        if (args.size() == 4 && sub.equals("edit")) {
             return editToken(args.get(1), args.get(2), args.get(3));
         }
-        if (args.size() >= 2 && Tokens.validName(args.get(1)) && args.getFirst().equals("add")) {
+        if (args.size() >= 2 && Tokens.validName(args.get(1)) && sub.equals("add")) {
             name = args.get(1);
             String phrase = args.size() == 2 ? name : String.join(" ", args.subList(2, args.size()));
             String host = getConfig().getString("public-host", "");
@@ -289,8 +305,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             return file == null ? "There already is a token with that name"
                     : "Made " + file + " [" + tokens.id(name) + "], it listens for \"" + phrase + "\" - move it to the client privately, then delete it here";
         }
-        if (name != null && (args.getFirst().equals("disable") || args.getFirst().equals("enable"))) {
-            boolean off = args.getFirst().equals("disable");
+        if (name != null && (sub.equals("disable") || sub.equals("enable"))) {
+            boolean off = sub.equals("disable");
             if (server == null) {
                 return "The connector is not running";
             }
@@ -304,7 +320,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             return off ? name + " is turned off until the server stops: it gets no chat and its commands are refused"
                     : name + " is turned on again. Chat from while it was off is not sent to it";
         }
-        if (name != null && args.getFirst().equals("remove")) {
+        if (name != null && sub.equals("remove")) {
             // only clean up after a token that exists, the name could be anything (like ../tokens)
             boolean known = tokens.exists(name);
             try {
@@ -380,6 +396,13 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         return System.currentTimeMillis() - times.getOrDefault(player, 0L) < ASKED_MILLIS;
     }
 
+    /** Drops expired entries from {@link #asked} so disconnected players do not accumulate. */
+    private void pruneAsked() {
+        long cutoff = System.currentTimeMillis() - ASKED_MILLIS;
+        asked.values().forEach(times -> times.values().removeIf(time -> time <= cutoff));
+        asked.entrySet().removeIf(entry -> entry.getValue().isEmpty());
+    }
+
     /** Everyone may talk, unless a permission manager decides who can. */
     private void setTalkDefault() {
         boolean managed = PERMISSION_MANAGERS.stream().anyMatch(n -> getServer().getPluginManager().getPlugin(n) != null);
@@ -392,7 +415,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     }
 
     /** What a player may do, or null if they are not online. Commands are answered with yes, no or as-player. */
-    Map<String, Object> can(String client, UUID id, List<String> nodes, List<String> commands,
+    Map<String, Object> can(String client, UUID id, List<String> nodes, List<String> commands, boolean ignoreBypass,
                             BooleanSupplier stillAllowed) throws Exception {
         List<Callable<Object>> steps = new ArrayList<>();
         steps.add(() -> {
@@ -406,10 +429,14 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }));
         commands.forEach(command -> steps.add(() -> {
             Player player = Bukkit.getPlayer(id);
-            return player == null ? null : Permissions.canRun(player, command).name().toLowerCase(Locale.ROOT).replace('_', '-');
+            return player == null ? null
+                    : Permissions.canRun(player, command, ignoreBypass).name().toLowerCase(Locale.ROOT).replace('_', '-');
         }));
         List<Object> results = queue.run(client, steps, stillAllowed);
         if (results.size() < steps.size()) {
+            if (!stillAllowed.getAsBoolean()) {
+                throw new CancellationException("the token was removed or turned off");
+            }
             throw new TimeoutException();
         }
         if (results.contains(null)) {
@@ -435,11 +462,13 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
      * If they are for a player, only those they are allowed to have run are run; the others return null.
      * May stop early when it takes long. Then the list is shorter, and the commands after it did not run.
      */
-    List<String> runCommands(List<String> commands, UUID forPlayer, String client, String from,
-                             BooleanSupplier stillAllowed) throws Exception {
+    List<String> runCommands(List<String> commands, UUID forPlayer, boolean ignoreBypass,
+                             String client, String from, BooleanSupplier stillAllowed) throws Exception {
         List<List<String>> replies = new ArrayList<>();
         List<Callable<String>> steps = new ArrayList<>();
         AtomicBoolean plugin = new AtomicBoolean();
+        AtomicBoolean refused = new AtomicBoolean();
+        final Object replyLock = new Object();
         for (String command : commands) {
             List<String> reply = Collections.synchronizedList(new ArrayList<>());
             replies.add(reply);
@@ -447,15 +476,33 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                 if (Permissions.hasPluginCommand(command)) {
                     plugin.set(true);
                 }
-                return runNow(command, forPlayer, client, from, reply);
+                String out = runNow(command, forPlayer, ignoreBypass, client, from, reply, replyLock);
+                if (out == null && forPlayer != null) {
+                    refused.set(true);
+                }
+                return out;
             });
         }
-        List<String> outputs = new ArrayList<>(queue.run(client, steps, stillAllowed));
+        List<String> outputs = new ArrayList<>(queue.run(client, steps, () -> stillAllowed.getAsBoolean() && !refused.get()));
         // some plugins (LuckPerms) answer later from their own thread: wait a little for those, here and not on the
         // main thread. Minecraft's own commands always answer at once, so a batch of only those does not wait
         long end = System.currentTimeMillis() + LATE_REPLY_MILLIS;
-        while (plugin.get() && System.currentTimeMillis() < end && silent(outputs, replies)) {
-            Thread.sleep(25);
+        if (plugin.get()) {
+            synchronized (replyLock) {
+                boolean waited = false;
+                long remaining;
+                while (silent(outputs, replies) && (remaining = end - System.currentTimeMillis()) > 0) {
+                    waited = true;
+                    replyLock.wait(remaining);
+                }
+                if (waited && !silent(outputs, replies)) {
+                    long settleEnd = Math.min(end, System.currentTimeMillis() + 25);
+                    long settle;
+                    while ((settle = settleEnd - System.currentTimeMillis()) > 0) {
+                        replyLock.wait(settle);
+                    }
+                }
+            }
         }
         for (int i = 0; i < outputs.size(); i++) {
             if ("".equals(outputs.get(i))) {
@@ -495,16 +542,19 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    private String runNow(String command, UUID forPlayer, String client, String from, List<String> output) {
+    private String runNow(String command, UUID forPlayer, boolean ignoreBypass, String client, String from,
+                          List<String> output, Object replyLock) {
         areas.used(client);
         String who = forPlayer == null ? from : from + " for " + forPlayer;
         if (Permissions.isOwnCommand(command)) {
             getSLF4JLogger().warn("{} was refused: {}", who, command);
-            return "Refused: this only works when it is typed in the server console";
+            return forPlayer == null ? "Refused: this only works when it is typed in the server console" : null;
         }
+        String line = Permissions.clean(command);
         if (forPlayer != null) {
             Player player = Bukkit.getPlayer(forPlayer);
-            Permissions.Answer answer = player == null ? Permissions.Answer.NO : Permissions.canRun(player, command);
+            Permissions.Answer answer = player == null ? Permissions.Answer.NO
+                    : Permissions.canRun(player, command, ignoreBypass);
             if (answer == Permissions.Answer.AS_PLAYER && askedRecently(client, forPlayer)) {
                 return runAsPlayer(player, command, client, who);
             }
@@ -512,12 +562,17 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                 getSLF4JLogger().info("{} was refused: {}", who, command);
                 return null;
             }
+            line = Permissions.forConsole(player, command, ignoreBypass);
         }
-        getSLF4JLogger().info("{} ran: {}", who, command);
+        getSLF4JLogger().info("{} ran: {}", who, line);
         try {
-            CommandSender sender = Bukkit.createCommandSender(
-                    message -> output.add(PlainTextComponentSerializer.plainText().serialize(message)));
-            if (!Bukkit.dispatchCommand(sender, Permissions.clean(command)) && output.isEmpty()) {
+            CommandSender sender = Bukkit.createCommandSender(message -> {
+                output.add(PlainTextComponentSerializer.plainText().serialize(message));
+                synchronized (replyLock) {
+                    replyLock.notifyAll();
+                }
+            });
+            if (!Bukkit.dispatchCommand(sender, line) && output.isEmpty()) {
                 output.add("Unknown or failed command");
             }
         } catch (CommandException e) {
@@ -539,9 +594,6 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     /** As if the player had typed it, so the command checks their permissions by itself. */
     private String runAsPlayer(Player player, String command, String client, String who) {
         String line = Permissions.usable(player, command);
-        player.sendMessage(Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
-                .append(Component.text("I can't tell if you're allowed to use /" + line.split("\\s+", 2)[0]
-                + ", so I'm running it as you. I can't see what it replies.", NamedTextColor.WHITE)));
         // other plugins can stop or change commands that players type
         PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, "/" + line);
         getServer().getPluginManager().callEvent(event);
@@ -550,9 +602,14 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             getSLF4JLogger().info("{} was stopped by another plugin: {}", who, command);
             return null;
         }
+        event.getPlayer().sendMessage(Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
+                .append(Component.text("I can't tell if you're allowed to use /" + changed.split("\\s+", 2)[0]
+                + ", so I'm running it as you. I can't see what it replies.", NamedTextColor.WHITE)));
         getSLF4JLogger().info("{} ran as the player: {}", who, changed);
         try {
-            Bukkit.dispatchCommand(event.getPlayer(), changed);
+            if (!Bukkit.dispatchCommand(event.getPlayer(), changed)) {
+                return FAILED_AS_PLAYER;
+            }
         } catch (RuntimeException e) {
             getSLF4JLogger().warn("A command failed", e);
             return FAILED_AS_PLAYER;
@@ -571,10 +628,10 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
      */
     boolean say(String client, String who, UUID to, String message, String color, BooleanSupplier stillAllowed)
             throws Exception {
-        String shown = message.replaceAll("[\\p{Cntrl}\\u00a7]", " ");
-        NamedTextColor named = NamedTextColor.NAMES.value(color);
+        String shown = message.replaceAll("[\\p{Cntrl}\\u00a7\\u2028\\u2029]", " ");
+        TextColor resolved = Tokens.color(color.toLowerCase(Locale.ROOT));
         Component line = Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
-                .append(Component.text(shown, named == null ? NamedTextColor.WHITE : named));
+                .append(Component.text(shown, resolved == null ? NamedTextColor.WHITE : resolved));
         return sync(stillAllowed, () -> {
             Player player = to == null ? null : Bukkit.getPlayer(to);
             if (to != null && player == null) {
@@ -593,6 +650,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     Map<String, Object> status(String client, BooleanSupplier stillAllowed) throws Exception {
         return sync(stillAllowed, () -> Map.<String, Object>of(
                 "you", client,
+                "strictFor", true, // ignoreBypass works, and a "for" batch stops at a refusal
                 "phrase", credentials.tokens().phrase(client),
                 "version", Bukkit.getMinecraftVersion(),
                 "plugin", getPluginMeta().getVersion(),
@@ -613,7 +671,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         String name = bigChunk ? "c." + x + "." + z + ".mcc" : "r." + x + "." + z + ".mca";
         Path folder = world.getWorldFolder().toPath();
         Path dimension = folder.resolve("dimensions").resolve(key.getNamespace()).resolve(key.getKey());
-        for (Path base : List.of(folder, dimension)) {
+        for (Path base : List.of(dimension, folder)) {
             Path file = base.resolve(kind).resolve(name);
             if (Files.isRegularFile(file)) {
                 return file;

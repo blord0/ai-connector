@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 /** Keeps the last events so a client that reconnects does not miss chat. */
@@ -45,14 +46,20 @@ final class EventLog {
                 lostChat = dropped.id();
             }
         }
+        pruneHidden();
         notifyAll();
     }
 
-    /** Returns events after the given id, waiting for one if there are none. A negative id means from now on. */
-    synchronized Batch after(long id, long waitMillis) throws InterruptedException {
-        long start = id < 0 ? lastId : id;
+    /**
+     * Returns events after the given id, waiting for one if needed. When {@code addressedFor} is non-null, waits until
+     * an event addressed to that token arrives, {@code wakeEarly} becomes true, the log closes, or the timeout expires.
+     */
+    synchronized Batch after(long id, long waitMillis, String addressedFor, BooleanSupplier wakeEarly)
+            throws InterruptedException {
+        long start = id < 0 ? lastId : (id > lastId ? 0 : id);
         long end = System.nanoTime() + waitMillis * 1_000_000;
-        while (lastId <= start && !closed) {
+        while (!closed && !wakeEarly.getAsBoolean()
+                && (addressedFor != null ? !hasAddressedAfter(start, addressedFor) : lastId <= start)) {
             long left = (end - System.nanoTime()) / 1_000_000;
             if (left <= 0) {
                 break;
@@ -64,20 +71,48 @@ final class EventLog {
         return new Batch(list, Math.max(start, lastId), lostChat);
     }
 
+    private boolean hasAddressedAfter(long start, String client) {
+        return !visible(client, Stream.concat(chat.stream(), other.stream())
+                .filter(e -> e.id() > start && client.equals(e.to())).toList()).isEmpty();
+    }
+
+    /** Wakes any waiting listeners. */
+    synchronized void wake() {
+        notifyAll();
+    }
+
     /** From now on a client gets nothing, until {@link #show}. */
     synchronized void hide(String client) {
         hidden.computeIfAbsent(client, name -> new ArrayList<>()).add(new Hidden(lastId, Long.MAX_VALUE));
+        notifyAll();
     }
 
     /** What was hidden until now stays hidden, only new events are sent again. */
     synchronized void show(String client) {
         hidden.getOrDefault(client, List.of()).replaceAll(h ->
                 h.to() == Long.MAX_VALUE ? new Hidden(h.from(), lastId) : h);
+        pruneHidden();
+        notifyAll();
     }
 
     /** The token was removed, so a new one with the same name must not get what was meant for the old one. */
     synchronized void forget(String client) {
         hidden.put(client, new ArrayList<>(List.of(new Hidden(0, lastId))));
+        pruneHidden();
+        notifyAll();
+    }
+
+    private void pruneHidden() {
+        long minRetainedId = lastId + 1;
+        if (!chat.isEmpty()) {
+            minRetainedId = Math.min(minRetainedId, chat.peekFirst().id());
+        }
+        if (!other.isEmpty()) {
+            minRetainedId = Math.min(minRetainedId, other.peekFirst().id());
+        }
+        long cutoff = minRetainedId;
+        hidden.values().forEach(ranges -> ranges.removeIf(h -> h.to() != Long.MAX_VALUE && h.to() < cutoff));
+        hidden.entrySet().removeIf(entry -> entry.getValue().isEmpty());
     }
 
     /** Leaves out what the client may not get. */

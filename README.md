@@ -11,6 +11,8 @@ To set it up, put the jar in `plugins` and start the server. Then type `aiconnec
 
 It only listens on the server's own machine by default, so use an SSH tunnel to reach it (`ssh -L 25580:127.0.0.1:25580 you@server`). If you'd rather open it up, set `bind` to `0.0.0.0` and `public-host` to your server's address in `config.yml` before adding people, then open the port (`port`, default `25580`) in your firewall
 
+If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.httpserver.maxReqTime=15 -Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.nodelay=true` to your JVM flags so those HTTP server settings apply.
+
 ## Security
 
 **Anyone with one of those files can run any command on your server, so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one. These only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
@@ -29,11 +31,11 @@ You can also pick who's allowed to connect with `allowed-ips`. If the port is op
 
 `ai.talk` is for who can talk to the AI, anyone without it gets ignored. Everyone has it by default, unless you have a permission manager (LuckPerms, etc), then you have to give it out yourself
 
-`ai.bypass` lets people ask for anything without their permissions being checked, including restarting the server or changing its plugins. The AI should still say no to stupid stuff, like a billion tnt minecarts, but that's up to the AI. With `mc-attach`, if it was started in a plugin's folder they can also ask for changes to that plugin. OPs have both (`ai.*`) unless you set one to `false` for them, so be careful who you OP
+`ai.bypass` lets people ask for anything without their permissions being checked, including restarting the server or changing its plugins. The AI should still say no to stupid stuff, like a billion tnt minecarts, but that's up to the AI. With `mc-attach`, if it was started in a plugin's folder they can also ask for changes to that plugin. OPs have both (`ai.*`) unless you set one to `false` for them, a permission has `default: false`, or LuckPerms has `enable-ops: false`, so be careful who you OP
 
 With `mc-attach`, the AI asks you at the start of each session if it's allowed to do stuff for `ai.bypass` players. If you run claude in auto mode, that can still get blocked sometimes (opping people mostly), since auto mode decides by itself. If you want it to always work, add an allow rule for `mc.py` on your server (like `Bash(python -I "<skill dir>/scripts/mc.py" myserver *)`) and run in normal mode, or in `dontAsk` mode so it can only do what you allowed. Don't use `--dangerously-skip-permissions`, anyone in chat could then try to trick it into running stuff on your PC
 
-Without `ai.bypass`, the AI shouldn't do anything for someone that they couldn't do themselves. So if someone asks for the seed and doesn't have `minecraft.command.seed` (or OP), it should say no. The AI has to ask the plugin to check this, then it's done with their UUID so Bedrock players work too. For commands from plugins it looks through all the permissions it can find for that plugin and the player, and checks if they fit the command. Some plugins (like Essentials) check stuff where this can't see it, so if it can't tell, it runs the command as the player instead and tells them. Then the plugin checks them like normal, but the AI can't see what it said. It'll only do that for someone who talked to that AI in the last 10 minutes. See [Permissions.java](src/main/java/xyz/blord/connector/Permissions.java) if you want to change how
+Without `ai.bypass`, the AI shouldn't do anything for someone that they couldn't do themselves. So if someone asks for the seed and doesn't have `minecraft.command.seed` (or OP), it should say no. The AI has to ask the plugin to check this, then it's done with their UUID so Bedrock players work too. For non-vanilla plugin commands it looks through all the permissions it can find for that plugin and the player: if matching permissions exist and the player has none of them it says no, otherwise it always runs the command as the player (`as-player`, unless `ai.bypass` is set) and tells them. Then the plugin checks them like normal, but the AI can't see what it said. It'll only do that for someone who talked to that AI in the last 10 minutes. See [Permissions.java](src/main/java/xyz/blord/connector/Permissions.java) if you want to change how
 
 When a plugin replaces one of Minecraft's commands (Essentials does this with `/give`, `/tp`, `/time` and loads more), having the permission for either one is enough, so `essentials.give` or `minecraft.command.give` both work. The AI also uses the `minecraft:` ones (`minecraft:give`) since some of the replaced ones are broken on 26.3
 
@@ -62,14 +64,14 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 |---|---|
 | `GET /v1/status` | Version, TPS and who's online |
 | `POST /v1/command` with `{"command": "..."}` | Runs a command and sends back what it said |
-| `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`). `asPlayer` says if it was run as them |
-| `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster. If you get less answers than commands, the rest didn't run |
+| `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`, unless `"ignoreBypass": true`). `asPlayer` says if it was run as them |
+| `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster (also supports `"for": "uuid"` and `"ignoreBypass": true`; then it stops at the first refused command, which answers `null`). If you get less answers than commands, the rest didn't run |
 | `POST /v1/say` with `{"text": "...", "to": "uuid", "color": "gray"}` | Shows a chat message with your token's name in front. Leave out `to` to tell everyone |
-| `POST /v1/can` with `{"player": "uuid", "nodes": [], "commands": []}` | Checks what a player is allowed to do (up to 200 things). Commands are `yes`, `no` or `as-player` |
-| `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token) and sends back its `id`. Let go after 30 minutes without commands |
+| `POST /v1/can` with `{"player": "uuid", "nodes": [], "commands": []}` | Checks what a player is allowed to do (up to 200 things; optional `"ignoreBypass": true`). Commands are `yes`, `no` or `as-player` |
+| `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token; optional `"world"`, default `minecraft:overworld`) and sends back its `id`. Let go after 30 minutes without commands |
 | `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
 | `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
-| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones). `forced` is chat that a command or plugin made a player say, which comes without its text. `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
+| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones; optional `addressed=1` to wait only for events addressed to you). `forced` is chat that a command or plugin made a player say, which comes without its text. `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
 | `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
 
 </details>

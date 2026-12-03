@@ -1,11 +1,15 @@
 package xyz.blord.connector;
 
 import com.google.gson.GsonBuilder;
+import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -23,6 +27,11 @@ record Credentials(Path folder, Tokens tokens, String fingerprint, SSLContext tl
 
     static Credentials loadOrCreate(Path folder) throws Exception {
         Files.createDirectories(folder);
+        try {
+            restrict(folder, "rwx------");
+        } catch (IOException | UnsupportedOperationException e) {
+            LoggerFactory.getLogger(Credentials.class).warn("Could not restrict permissions on {}: {}", folder, e.getMessage());
+        }
         Path passwordFile = folder.resolve("keystore-password.txt");
         String password = secret(passwordFile);
         Path keystore = folder.resolve("keystore.p12");
@@ -111,13 +120,30 @@ record Credentials(Path folder, Tokens tokens, String fingerprint, SSLContext tl
         Process process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-alias", "connector",
                 "-keyalg", "EC", "-groupname", "secp256r1", "-dname", "CN=connector", "-validity", "36500",
                 "-storetype", "PKCS12", "-keystore", unfinished.toString(), "-storepass:file", passwordFile.toString())
-                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+                .redirectErrorStream(true).start();
+        StringBuilder output = new StringBuilder();
+        Thread reader = Thread.ofVirtual().start(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buffer = new char[1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    if (output.length() < 4096) {
+                        output.append(buffer, 0, Math.min(read, 4096 - output.length()));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        });
         if (!process.waitFor(60, TimeUnit.SECONDS)) {
             process.destroyForcibly();
+            reader.join(1000);
             throw new IOException("keytool took too long");
         }
+        reader.join(1000);
         if (process.exitValue() != 0) {
-            throw new IOException("keytool failed with code " + process.exitValue());
+            String details = output.toString().strip();
+            throw new IOException("keytool failed with code " + process.exitValue()
+                    + (details.isEmpty() ? "" : ": " + details));
         }
         restrict(unfinished, "rw-------");
         Files.move(unfinished, keystore);
