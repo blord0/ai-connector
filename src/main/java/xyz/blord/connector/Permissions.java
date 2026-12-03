@@ -41,6 +41,18 @@ final class Permissions {
         return line.startsWith("/") ? line.substring(1) : line;
     }
 
+    /** Whether any part of this command line is a plugin's command. Only those can answer after they finished. */
+    static boolean hasPluginCommand(String commandLine) {
+        for (String part : RUN.split(clean(commandLine))) {
+            String[] words = part.strip().split("\\s+");
+            Command command = Bukkit.getCommandMap().getCommand(words[0].toLowerCase(Locale.ROOT));
+            if (command != null && !isVanilla(command)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Whether any part of this command line is the command that manages tokens. */
     static boolean isOwnCommand(String commandLine) {
         for (String part : RUN.split(commandLine.strip())) {
@@ -79,25 +91,97 @@ final class Permissions {
         for (String part : parts) {
             String[] words = part.strip().split("\\s+");
             Command command = Bukkit.getCommandMap().getCommand(words[0].toLowerCase(Locale.ROOT));
-            if (command == null || !command.testPermissionSilent(player)) {
+            plugin |= command != null && !isVanilla(command);
+            Answer one = either(player, words, parts.length > 1);
+            if (one == Answer.NO) {
                 return Answer.NO;
             }
-            if (!command.getClass().getName().equals(VANILLA)) {
-                plugin = true;
-                Answer one = command instanceof PluginIdentifiableCommand owned
-                        ? fits(player, owned.getPlugin(), command, words) : Answer.AS_PLAYER;
-                if (one == Answer.NO) {
-                    return Answer.NO;
-                }
-                if (one == Answer.AS_PLAYER || parts.length > 1) {
-                    answer = Answer.AS_PLAYER;
-                }
+            if (one == Answer.AS_PLAYER) {
+                answer = Answer.AS_PLAYER;
             }
         }
         if (line.contains("@") && !hasNode(player, "minecraft.command.selector")) {
             return plugin ? Answer.AS_PLAYER : Answer.NO; // may be a selector, also inside text
         }
         return answer;
+    }
+
+    /**
+     * A plugin can replace one of Minecraft's commands (Essentials' give for give, while minecraft:give stays).
+     * Then a permission for either of the two is enough, whichever name was used. Two plugins' commands never count
+     * for each other.
+     */
+    private static Answer either(Player player, String[] words, boolean chained) {
+        String name = words[0].toLowerCase(Locale.ROOT);
+        Answer answer = one(player, words, chained);
+        String other = twin(name);
+        if (answer == Answer.YES || other == null) {
+            return answer;
+        }
+        String[] twinWords = words.clone();
+        twinWords[0] = other;
+        Answer second = one(player, twinWords, chained);
+        if (second == Answer.YES || answer == Answer.AS_PLAYER || second == Answer.AS_PLAYER) {
+            return second == Answer.YES ? Answer.YES : Answer.AS_PLAYER;
+        }
+        return Answer.NO;
+    }
+
+    /** One command of a line. A plugin's command inside an execute chain can't be checked, so it is run as the player. */
+    private static Answer one(Player player, String[] words, boolean chained) {
+        Command command = Bukkit.getCommandMap().getCommand(words[0].toLowerCase(Locale.ROOT));
+        if (command == null || !command.testPermissionSilent(player)) {
+            return Answer.NO;
+        }
+        if (isVanilla(command)) {
+            return Answer.YES;
+        }
+        Answer answer = command instanceof PluginIdentifiableCommand owned
+                ? fits(player, owned.getPlugin(), command, words) : Answer.AS_PLAYER;
+        return answer == Answer.YES && chained ? Answer.AS_PLAYER : answer;
+    }
+
+    /** The other name of a command that a plugin replaced (give and minecraft:give), or null if there is none. */
+    private static String twin(String name) {
+        String other = name.startsWith("minecraft:") ? name.substring("minecraft:".length())
+                : name.contains(":") ? null : "minecraft:" + name;
+        if (other == null) {
+            return null;
+        }
+        Command command = Bukkit.getCommandMap().getCommand(name);
+        Command twin = Bukkit.getCommandMap().getCommand(other);
+        return command == null || twin == null || command == twin || isVanilla(command) == isVanilla(twin) ? null : other;
+    }
+
+    /**
+     * For running a line as the player: uses the twin of a command (see {@link #twin}) where the player may use only
+     * that one, so a permission for either is enough there too.
+     */
+    static String usable(Player player, String commandLine) {
+        String line = clean(commandLine);
+        String[] parts = RUN.split(line);
+        boolean changed = false;
+        for (int i = 0; i < parts.length; i++) {
+            String[] words = parts[i].strip().split("\\s+", 2);
+            String name = words[0].toLowerCase(Locale.ROOT);
+            String other = twin(name);
+            if (other != null && !Bukkit.getCommandMap().getCommand(name).testPermissionSilent(player)
+                    && Bukkit.getCommandMap().getCommand(other).testPermissionSilent(player)) {
+                parts[i] = other + (words.length > 1 ? " " + words[1] : "");
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return line;
+        }
+        for (int i = 0; i < parts.length; i++) {
+            parts[i] = parts[i].strip();
+        }
+        return String.join(" run ", parts);
+    }
+
+    private static boolean isVanilla(Command command) {
+        return command.getClass().getName().equals(VANILLA);
     }
 
     /**

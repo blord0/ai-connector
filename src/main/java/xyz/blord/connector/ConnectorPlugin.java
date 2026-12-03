@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -44,10 +45,13 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private static final long COMMAND_TIMEOUT_SECONDS = 60;
+    /** How long to wait for replies that come after a command finished, like LuckPerms' from its own thread. */
+    private static final long LATE_REPLY_MILLIS = 500;
     private static final long ASKED_MILLIS = 10 * 60_000;
     static final String RAN_AS_PLAYER = "Ran as the player, so the reply only went to them";
 
@@ -342,9 +346,44 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
      */
     List<String> runCommands(List<String> commands, UUID forPlayer, String client, String from,
                              BooleanSupplier stillAllowed) throws Exception {
-        List<Callable<String>> steps = commands.stream()
-                .map(command -> (Callable<String>) () -> runNow(command, forPlayer, client, from)).toList();
-        return queue.run(client, steps, stillAllowed);
+        List<List<String>> replies = new ArrayList<>();
+        List<Callable<String>> steps = new ArrayList<>();
+        AtomicBoolean plugin = new AtomicBoolean();
+        for (String command : commands) {
+            List<String> reply = Collections.synchronizedList(new ArrayList<>());
+            replies.add(reply);
+            steps.add(() -> {
+                if (Permissions.hasPluginCommand(command)) {
+                    plugin.set(true);
+                }
+                return runNow(command, forPlayer, client, from, reply);
+            });
+        }
+        List<String> outputs = new ArrayList<>(queue.run(client, steps, stillAllowed));
+        // some plugins (LuckPerms) answer later from their own thread: wait a little for those, here and not on the
+        // main thread. Minecraft's own commands always answer at once, so a batch of only those does not wait
+        long end = System.currentTimeMillis() + LATE_REPLY_MILLIS;
+        while (plugin.get() && System.currentTimeMillis() < end && silent(outputs, replies)) {
+            Thread.sleep(25);
+        }
+        for (int i = 0; i < outputs.size(); i++) {
+            if ("".equals(outputs.get(i))) {
+                synchronized (replies.get(i)) {
+                    outputs.set(i, String.join("\n", replies.get(i)));
+                }
+            }
+        }
+        return outputs;
+    }
+
+    /** Whether a command that ran has not said anything yet. */
+    private static boolean silent(List<String> outputs, List<List<String>> replies) {
+        for (int i = 0; i < outputs.size(); i++) {
+            if ("".equals(outputs.get(i)) && replies.get(i).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Runs something on the main thread and waits for it. */
@@ -357,7 +396,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }).get(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
     }
 
-    private String runNow(String command, UUID forPlayer, String client, String from) {
+    private String runNow(String command, UUID forPlayer, String client, String from, List<String> output) {
         areas.used(client);
         String who = forPlayer == null ? from : from + " for " + forPlayer;
         if (Permissions.isOwnCommand(command)) {
@@ -376,7 +415,6 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             }
         }
         getSLF4JLogger().info("{} ran: {}", who, command);
-        List<String> output = new ArrayList<>();
         try {
             CommandSender sender = Bukkit.createCommandSender(
                     message -> output.add(PlainTextComponentSerializer.plainText().serialize(message)));
@@ -394,12 +432,14 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             getSLF4JLogger().warn("A command failed", e);
             output.add("The command failed: " + e.getMessage()); // other commands of the batch did run
         }
-        return String.join("\n", output);
+        synchronized (output) {
+            return String.join("\n", output);
+        }
     }
 
     /** As if the player had typed it, so the command checks their permissions by itself. */
     private String runAsPlayer(Player player, String command, String client, String who) {
-        String line = Permissions.clean(command);
+        String line = Permissions.usable(player, command);
         player.sendMessage(Component.text("[" + client + "] I can't tell if you're allowed to use /" + line.split("\\s+", 2)[0]
                 + ", so I'm running it as you. I can't see what it replies."));
         // other plugins can stop or change commands that players type
