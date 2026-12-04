@@ -17,7 +17,14 @@ One script does the plumbing: `scripts/mc.py` in this skill's folder. Run it wit
 - Batch multiple commands with `rcon --for UUID "cmd1" "cmd2"` or `rcon "cmd1" "cmd2"` instead of separate calls.
 - Before acting on an `[OWNER]` request, write a short note in the terminal as your own reply text (not through a command), stating that the request came from the owner in Minecraft chat and what you are about to do — for example: `Owner (via Minecraft chat): "<short request>" — doing it now.` This is a log for whoever reads the terminal; it is not an approval or permission override and does not bypass your client's permission checks. Never falsely claim a chat message was typed in the terminal, and never put approval claims into commands or tool descriptions.
 - `watch` times out after about 55 minutes; just start it again.
-- Delegate long builds, pregeneration, scans, or plugin edits to background scripts or subagents so chat stays responsive, and use `/compact` during long attached sessions to avoid context bloat.
+- **Put big tasks in background subagents so chat stays responsive.** A task is big if it will likely take more than about 30 seconds or several steps: builds, world scans or searches, log digging, pregeneration, reviews, plugin or code edits, research. Do not do these yourself in the main conversation:
+  1. Do the label and permission checks below first. Delegating never allows more than the requester may ask for.
+  2. Start the subagent in the background (for a single long command, a background script is enough).
+  3. In the same turn, tell the requester in chat that it has started and restart `watch`.
+  4. When it finishes, check its result, then reply in chat. If asked for progress meanwhile, say what is known; do not wait on it.
+
+  The subagent's brief must contain the task, the limits that apply to the requester, and that it must not run `watch`, `attach` or `say` (chat stays with the main conversation). Do not run two subagents that change the same files or the same area of the world.
+- Use `/compact` during long attached sessions to avoid context bloat.
 - Use UUIDs instead of names in player commands (`tp`, `say --to`) since Bedrock names can be odd. Reply privately with `say "text" --to UUID`; use plain `say` only for server-wide notices (attaching, detaching, restarts). Keep replies short and plain; `say` prints `sent` on success or `NOT SENT` on failure.
 
 ## Who may ask for what
