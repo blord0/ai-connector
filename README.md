@@ -11,7 +11,7 @@ To set it up, put the jar in `plugins` and start the server. Then type `aiconnec
 
 It only listens on the server's own machine by default, so use an SSH tunnel to reach it (`ssh -L 25580:127.0.0.1:25580 you@server`). If you'd rather open it up, set `bind` to `0.0.0.0` and `public-host` to your server's address in `config.yml` before adding people, then open the port (`port`, default `25580`) in your firewall
 
-If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.httpserver.maxReqTime=15 -Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.nodelay=true` to your JVM flags so those HTTP server settings apply.
+If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.httpserver.maxReqTime=120 -Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.nodelay=true` to your JVM flags so those HTTP server settings apply.
 
 ## Security
 
@@ -43,6 +43,10 @@ When a plugin replaces one of Minecraft's commands (Essentials does this with `/
 
 The AI can download region files for backups and to check what it built. Set `allow-region-download` to `false` if you don't want that. See [ConnectorPlugin.java](src/main/java/xyz/blord/connector/ConnectorPlugin.java) for where it looks for them
 
+It can also list and read server files, edit plugin and server configs (`plugins/<plugin>/...`, `config/...`, `bukkit.yml`, `spigot.yml`, `paper.yml`, `paper-*.yml`, `purpur.yml`, `pufferfish.yml`, `commands.yml`, `permissions.yml`, `help.yml`), and update plugins by putting the new `.jar` in `plugins/update/`, so Paper swaps it in on the next restart (it can't add new plugins that way). It can't touch `plugins/AIConnector` or `server.properties` (if yours has another name with `--config`, that one isn't blocked), or write `.jar`s anywhere else. Still, it can read other plugins' secrets and an uploaded jar can do anything, so set `allow-file-access` to `false` in `config.yml` if you don't want that. If you're updating from an older version it stays off until you add `allow-file-access: true`. Reading region files this way also needs `allow-region-download`
+
+Uploads have to finish within 2 minutes, so a really big jar on slow internet won't make it
+
 Chat that a player didn't actually type, like from `/sudo`, gets caught and the AI only gets told that it happened, so nobody can be made to ask it for stuff. A plugin that really wants to fake chat could still get around this.
 
 Chat sent while the AI isn't listening is kept (the last 2000 messages), so it can catch up later. It's lost if the server restarts though, but the AI's side can tell that something might be missing
@@ -73,6 +77,9 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
 | `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones; optional `addressed=1` to wait only for events addressed to you). `forced` is chat that a command or plugin made a player say, which comes without its text. `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
 | `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
+| `GET /v1/files?path=...` | Lists a directory inside the server folder (omit `path` for the root). `plugins/AIConnector` and `server.properties` are omitted |
+| `GET /v1/file?path=...` | Downloads a file (up to 50 MB, with `X-SHA256`). `plugins/AIConnector` and `server.properties` are blocked, and so are `.mca`/`.mcc` files if `allow-region-download` is off |
+| `PUT /v1/file?path=...` | Writes a config/data file, or a plugin jar to `plugins/update/<name>.jar` (up to 100 MB, optional `X-SHA256` check). For a jar it sends back its `plugin` name and whether that one is `installed` |
 
 </details>
 

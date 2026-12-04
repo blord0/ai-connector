@@ -12,22 +12,32 @@ import com.sun.net.httpserver.HttpsServer;
 import org.bukkit.Bukkit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.IllegalPluginAccessException;
+import org.bukkit.plugin.Plugin;
 
 import javax.net.ssl.SSLParameters;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -40,6 +50,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /** The HTTPS server. Nothing is read or answered without the token. */
 final class ConnectorServer {
@@ -54,8 +66,16 @@ final class ConnectorServer {
     private static final int MAX_CHECKS = 200;
     private static final int MAX_REQUESTS = 32;
     private static final long MAX_REGION = 512L * 1024 * 1024;
+    private static final long MAX_FILE_READ = 50L * 1024 * 1024;
+    private static final long MAX_FILE_WRITE = 100L * 1024 * 1024;
 
     private record Failures(int count, long since) {
+    }
+
+    private static final class ClientGoneException extends IOException {
+        ClientGoneException(IOException cause) {
+            super(cause);
+        }
     }
 
     private final ConnectorPlugin plugin;
@@ -63,6 +83,8 @@ final class ConnectorServer {
     private final EventLog events;
     private final Set<InetAddress> allowedIps;
     private final boolean regionDownload;
+    private final boolean fileAccess;
+    private final ServerFiles files;
     private final HttpsServer http;
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<String, Failures> failures = new ConcurrentHashMap<>();
@@ -73,18 +95,21 @@ final class ConnectorServer {
     /** Tokens turned off in the console until the server stops: they get nothing, but stay connected. */
     private final Set<String> disabled = ConcurrentHashMap.newKeySet();
     private final Semaphore downloads = new Semaphore(2);
+    private final Semaphore uploads = new Semaphore(2);
     private long lastFailureLog;
     private int unloggedFailures;
 
     ConnectorServer(ConnectorPlugin plugin, Credentials credentials, EventLog events, String bind, int port,
-                    Set<String> allowedIps, boolean regionDownload) throws IOException {
+                    Set<String> allowedIps, boolean regionDownload, boolean fileAccess) throws IOException {
         this.plugin = plugin;
         this.credentials = credentials;
         this.events = events;
         this.allowedIps = allowedIps.stream().map(InetAddress::ofLiteral).collect(Collectors.toSet());
         this.regionDownload = regionDownload;
-        // drop clients that connect and then send nothing
-        setDefaultProperty("sun.net.httpserver.maxReqTime", "15");
+        this.fileAccess = fileAccess;
+        this.files = new ServerFiles(Path.of(""), plugin.getDataFolder().toPath());
+        // drop clients that connect and then send nothing (the time includes uploads, so it can't be very short)
+        setDefaultProperty("sun.net.httpserver.maxReqTime", "120");
         setDefaultProperty("jdk.httpserver.maxConnections", "128");
         setDefaultProperty("sun.net.httpserver.nodelay", "true");
         http = HttpsServer.create(new InetSocketAddress(bind, port), 0);
@@ -125,7 +150,7 @@ final class ConnectorServer {
             seen.put(client, System.currentTimeMillis());
             Semaphore requests = open.computeIfAbsent(client, name -> new Semaphore(MAX_REQUESTS));
             if (!requests.tryAcquire()) {
-                error(exchange, 503, "too many requests at once");
+                fail(exchange, client, 503, "too many requests at once");
                 return;
             }
             try {
@@ -135,43 +160,48 @@ final class ConnectorServer {
             }
         } catch (CancellationException e) {
             if (client != null && disabled.contains(client)) {
-                error(exchange, 403, "you were turned off in the server console");
+                fail(exchange, client, 403, "you were turned off in the server console");
             } else {
-                error(exchange, 401, "the token was removed or turned off");
+                fail(exchange, client, 401, "the token was removed or turned off");
             }
         } catch (InterruptedException e) {
             error(exchange, 503, "the server is stopping; the command may or may not have run");
             Thread.currentThread().interrupt();
         } catch (IllegalPluginAccessException e) {
-            error(exchange, 503, "the server is stopping");
+            fail(exchange, client, 503, "the server is stopping");
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException | JsonParseException e) {
-            error(exchange, 400, "bad request");
+            fail(exchange, client, 400, "bad request");
         } catch (TimeoutException e) {
-            error(exchange, 504, "the server is too busy; the command may or may not have run");
+            fail(exchange, client, 504, "the server is too busy; the command may or may not have run");
         } catch (IOException e) {
-            // the client went away
+            // the client went away, but with files it can also be the disk
+            if (!(e instanceof ClientGoneException) && exchange.getResponseCode() == -1
+                    && exchange.getRequestURI().getPath().startsWith("/v1/file")) {
+                plugin.getSLF4JLogger().warn("File request failed", e);
+                fail(exchange, client, 500, "file request failed (" + e.getClass().getSimpleName() + "), see the server log");
+            }
         } catch (ExecutionException e) {
             if (e.getCause() instanceof IllegalArgumentException) {
-                error(exchange, 400, "bad request");
+                fail(exchange, client, 400, "bad request");
                 return;
             }
             if (e.getCause() instanceof CancellationException) {
                 if (client != null && disabled.contains(client)) {
-                    error(exchange, 403, "you were turned off in the server console");
+                    fail(exchange, client, 403, "you were turned off in the server console");
                 } else {
-                    error(exchange, 401, "the token was removed or turned off");
+                    fail(exchange, client, 401, "the token was removed or turned off");
                 }
                 return;
             }
             if (e.getCause() instanceof IllegalPluginAccessException) {
-                error(exchange, 503, "the server is stopping");
+                fail(exchange, client, 503, "the server is stopping");
                 return;
             }
             plugin.getSLF4JLogger().warn("Request failed", e);
-            error(exchange, 500, "request failed, see the server log");
+            fail(exchange, client, 500, "request failed, see the server log");
         } catch (Exception e) {
             plugin.getSLF4JLogger().warn("Request failed", e);
-            error(exchange, 500, "request failed, see the server log");
+            fail(exchange, client, 500, "request failed, see the server log");
         }
     }
 
@@ -179,7 +209,7 @@ final class ConnectorServer {
         String route = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
         // events still answer (with nothing), so its listener keeps running and it shows up for enable
         if (disabled.contains(client) && !route.equals("GET /v1/events")) {
-            error(exchange, 403, "you were turned off in the server console");
+            fail(exchange, client, 403, "you were turned off in the server console");
             return;
         }
         switch (route) {
@@ -192,6 +222,9 @@ final class ConnectorServer {
             case "POST /v1/unload" -> unload(exchange, client);
             case "GET /v1/events" -> events(exchange, client);
             case "GET /v1/region" -> region(exchange, client);
+            case "GET /v1/files" -> listFiles(exchange, client);
+            case "GET /v1/file" -> readFile(exchange, client);
+            case "PUT /v1/file" -> writeFile(exchange, client);
             default -> error(exchange, 404, "no such route");
         }
     }
@@ -576,6 +609,280 @@ final class ConnectorServer {
             Thread.sleep(500);
         }
         throw new IOException("the server keeps writing to this file");
+    }
+
+    private void listFiles(HttpExchange exchange, String client) throws Exception {
+        String path = query(exchange).getOrDefault("path", "");
+        if (!fileAccess) {
+            refuseFile(exchange, client, path, 403, "file access is disabled");
+            return;
+        }
+        ServerFiles.Resolved dir;
+        try {
+            dir = files.resolveDir(path);
+        } catch (ServerFiles.RefusedException e) {
+            refuseFile(exchange, client, path, e.status, e.getMessage());
+            return;
+        }
+        reply(exchange, 200, Map.of("path", dir.relative(), "entries", files.list(dir)));
+    }
+
+    private void readFile(HttpExchange exchange, String client) throws Exception {
+        String path = query(exchange).get("path");
+        if (!fileAccess) {
+            refuseFile(exchange, client, path, 403, "file access is disabled");
+            return;
+        }
+        ServerFiles.Resolved target;
+        try {
+            target = files.resolveRead(path);
+        } catch (ServerFiles.RefusedException e) {
+            refuseFile(exchange, client, path, e.status, e.getMessage());
+            return;
+        }
+        String name = target.path().getFileName().toString().toLowerCase(Locale.ROOT);
+        if (!regionDownload && (name.endsWith(".mca") || name.endsWith(".mcc"))) {
+            refuseFile(exchange, client, path, 403, "region downloads are turned off");
+            return;
+        }
+        BooleanSupplier still = still(exchange, client);
+        downloads.acquire(); // the whole file is kept in memory
+        try {
+            if (!still.getAsBoolean()) {
+                throw new CancellationException();
+            }
+            byte[] data = null;
+            boolean unchanged = false;
+            for (int attempt = 0; attempt < 4 && !unchanged; attempt++) {
+                if (attempt > 0) {
+                    Thread.sleep(300);
+                }
+                BasicFileAttributes before = Files.readAttributes(target.path(), BasicFileAttributes.class);
+                data = null;
+                if (before.size() <= MAX_FILE_READ) {
+                    try (InputStream in = Files.newInputStream(target.path())) {
+                        data = in.readNBytes((int) MAX_FILE_READ + 1); // it may be growing
+                    }
+                }
+                if (data == null || data.length > MAX_FILE_READ) {
+                    refuseFile(exchange, client, path, 413, "file too big");
+                    return;
+                }
+                BasicFileAttributes after = Files.readAttributes(target.path(), BasicFileAttributes.class);
+                unchanged = data.length == after.size() && before.lastModifiedTime().equals(after.lastModifiedTime());
+            }
+            if (!unchanged && !name.endsWith(".log")) { // logs only grow, so part of one is fine
+                refuseFile(exchange, client, path, 409, "the server keeps writing to this file");
+                return;
+            }
+            plugin.getSLF4JLogger().info("{} ({}) read file: {} ({} bytes)",
+                    client, address(exchange), target.relative(), data.length);
+            exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+            exchange.getResponseHeaders().set("X-SHA256",
+                    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)));
+            exchange.sendResponseHeaders(200, data.length == 0 ? -1 : data.length);
+            if (data.length > 0) {
+                exchange.getResponseBody().write(data);
+            }
+        } finally {
+            downloads.release();
+        }
+    }
+
+    private void writeFile(HttpExchange exchange, String client) throws Exception {
+        String path = query(exchange).get("path");
+        if (!fileAccess) {
+            refuseFile(exchange, client, path, 403, "file access is disabled");
+            return;
+        }
+        ServerFiles.Resolved target;
+        try {
+            target = files.resolveWrite(path);
+        } catch (ServerFiles.RefusedException e) {
+            refuseFile(exchange, client, path, e.status, e.getMessage());
+            return;
+        }
+        String contentLength = exchange.getRequestHeaders().getFirst("Content-Length");
+        if (contentLength != null) {
+            long declared;
+            try {
+                declared = Long.parseLong(contentLength.strip());
+            } catch (NumberFormatException e) {
+                refuseFile(exchange, client, path, 400, "bad Content-Length");
+                return;
+            }
+            if (declared < 0 || declared > MAX_FILE_WRITE) {
+                refuseFile(exchange, client, path, 413, "file too big");
+                return;
+            }
+        }
+        String expectedSha = exchange.getRequestHeaders().getFirst("X-SHA256");
+        if (expectedSha != null) {
+            expectedSha = expectedSha.strip().toLowerCase(Locale.ROOT);
+            if (!expectedSha.matches("[0-9a-f]{64}")) {
+                refuseFile(exchange, client, path, 400, "bad X-SHA256");
+                return;
+            }
+        }
+        BooleanSupplier still = still(exchange, client);
+        uploads.acquire();
+        try {
+            if (!still.getAsBoolean()) {
+                throw new CancellationException();
+            }
+            store(exchange, client, target, expectedSha, still);
+        } finally {
+            uploads.release();
+        }
+    }
+
+    /** Receives the body into a temporary file next to the target, then moves it into place. */
+    private void store(HttpExchange exchange, String client, ServerFiles.Resolved target, String expectedSha,
+                       BooleanSupplier still) throws Exception {
+        Path file;
+        try {
+            file = files.ensureWritableParent(target.path());
+        } catch (ServerFiles.RefusedException e) {
+            refuseFile(exchange, client, target.relative(), e.status, e.getMessage());
+            return;
+        }
+        // not createTempFile, which would leave every written file readable by its owner only
+        Path tmp = Files.createFile(file.resolveSibling(".aiconnector-" + UUID.randomUUID() + ".tmp"));
+        boolean moved = false;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            long written = 0;
+            byte[] buf = new byte[65536];
+            InputStream in = exchange.getRequestBody(); // left open, so the rest can still be discarded
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                int n;
+                while ((n = receive(in, buf)) != -1) {
+                    written += n;
+                    if (written > MAX_FILE_WRITE) {
+                        refuseFile(exchange, client, target.relative(), 413, "file too big");
+                        return;
+                    }
+                    digest.update(buf, 0, n);
+                    out.write(buf, 0, n);
+                }
+            }
+            String actualSha = HexFormat.of().formatHex(digest.digest());
+            if (expectedSha != null && !expectedSha.equals(actualSha)) {
+                refuseFile(exchange, client, target.relative(), 400, "sha256 mismatch");
+                return;
+            }
+            Map<String, Object> answer = new LinkedHashMap<>();
+            answer.put("path", target.relative());
+            answer.put("size", written);
+            answer.put("sha256", actualSha);
+            if (target.relative().endsWith(".jar")) { // only possible in plugins/update
+                String name = pluginName(tmp);
+                if (name == null) {
+                    refuseFile(exchange, client, target.relative(), 400, "not a plugin jar (no name in plugin.yml)");
+                    return;
+                }
+                Path folder = file.getParent();
+                if (!plugin.sync(still, () -> {
+                    Path update = Bukkit.getUpdateFolderFile().toPath();
+                    return Files.exists(update) && Files.isSameFile(update, folder);
+                })) {
+                    refuseFile(exchange, client, target.relative(), 409,
+                            "this server uses another update folder, so it would never look there");
+                    return;
+                }
+                answer.put("plugin", name);
+                answer.put("installed", plugin.sync(still, () -> {
+                    Plugin found = Bukkit.getPluginManager().getPlugin(name); // also finds names it only provides
+                    return found != null && found.getPluginMeta().getName().equals(name);
+                }));
+            }
+            if (!still.getAsBoolean()) {
+                throw new CancellationException();
+            }
+            // Re-check target isn't a symlink right before moving into place
+            if (Files.isSymbolicLink(file)) {
+                refuseFile(exchange, client, target.relative(), 403, "cannot write to a symbolic link");
+                return;
+            }
+            if (Files.exists(file) && Files.getFileAttributeView(file, PosixFileAttributeView.class) != null) {
+                Files.setPosixFilePermissions(tmp, Files.getPosixFilePermissions(file));
+            }
+            try {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+            plugin.getSLF4JLogger().info("{} ({}) wrote file: {} ({} bytes, sha256={})",
+                    client, address(exchange), target.relative(), written, actualSha);
+            reply(exchange, 200, answer);
+        } finally {
+            if (!moved) {
+                Files.deleteIfExists(tmp);
+            }
+        }
+    }
+
+    /** The name a plugin jar gives itself, or null if it is not one. */
+    private static String pluginName(Path jar) {
+        try (ZipFile zip = new ZipFile(jar.toFile())) {
+            ZipEntry entry = zip.getEntry("paper-plugin.yml");
+            if (entry == null) {
+                entry = zip.getEntry("plugin.yml");
+            }
+            if (entry == null) {
+                return null;
+            }
+            try (InputStream in = zip.getInputStream(entry)) {
+                YamlConfiguration yaml = new YamlConfiguration();
+                yaml.loadFromString(new String(in.readNBytes(1 << 20), StandardCharsets.UTF_8));
+                return yaml.getString("name");
+            }
+        } catch (IOException | InvalidConfigurationException e) {
+            return null;
+        }
+    }
+
+    private void refuseFile(HttpExchange exchange, String client, String path, int code, String message) {
+        // control characters could forge lines in the server log
+        String shown = String.valueOf(path).replaceAll("[\\p{Cntrl}\\u0080-\\u009f\\u2028\\u2029]", "?");
+        plugin.getSLF4JLogger().info("{} ({}) was refused a file: {} ({})", client, address(exchange), shown, message);
+        fail(exchange, client, code, message);
+    }
+
+    private static int receive(InputStream in, byte[] buf) throws ClientGoneException {
+        try {
+            return in.read(buf);
+        } catch (IOException e) {
+            throw new ClientGoneException(e);
+        }
+    }
+
+    /** An error, after taking in the upload of a client that got past authorize. */
+    private void fail(HttpExchange exchange, String client, int code, String message) {
+        if (client != null && exchange.getRequestMethod().equals("PUT")) {
+            discardBody(exchange);
+        }
+        error(exchange, code, message);
+    }
+
+    /** Takes in the rest of an upload, since a client that is still sending would not get the answer. */
+    private static void discardBody(HttpExchange exchange) {
+        try {
+            InputStream in = exchange.getRequestBody();
+            byte[] buf = new byte[65536];
+            long left = MAX_FILE_WRITE;
+            int n;
+            while (left > 0 && (n = in.read(buf)) != -1) {
+                left -= n;
+            }
+        } catch (IOException e) {
+            // already read, or the client went away
+        }
+    }
+
+    private static String address(HttpExchange exchange) {
+        return exchange.getRemoteAddress().getAddress().getHostAddress();
     }
 
     private static Map<String, String> query(HttpExchange exchange) {

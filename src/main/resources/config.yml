@@ -10,3 +10,7 @@ allowed-ips: []
 
 # Let clients download region, entities and poi files (used for backups and checking builds).
 allow-region-download: true
+
+# Let clients list, read and write server files (configs, plugin data, and plugin updates in plugins/update).
+# plugins/AIConnector and server.properties are always blocked. Off if this line is missing.
+allow-file-access: true

@@ -72,6 +72,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private final Map<String, Map<UUID, Long>> asked = new HashMap<>();
     private ConnectorServer server;
     private Credentials credentials;
+    private boolean fileAccess;
 
     @Override
     public void onEnable() {
@@ -84,7 +85,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             server = new ConnectorServer(this, credentials, events,
                     getConfig().getString("bind", "127.0.0.1"), port,
                     allowedIps(),
-                    getConfig().getBoolean("allow-region-download"));
+                    getConfig().getBoolean("allow-region-download"),
+                    fileAccess);
             server.start();
         } catch (Exception e) {
             getSLF4JLogger().error("Could not open the port", e);
@@ -125,6 +127,14 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }
         if (!config.isBoolean("allow-region-download")) {
             throw new IOException("config.yml needs allow-region-download, true or false");
+        }
+        if (config.contains("allow-file-access") && !config.isBoolean("allow-file-access")) {
+            throw new IOException("config.yml needs allow-file-access, true or false");
+        }
+        // a config from before this existed does not have it, and that must not turn it on
+        fileAccess = config.getBoolean("allow-file-access", false);
+        if (!config.contains("allow-file-access")) {
+            getSLF4JLogger().info("File access is off. To turn it on, add allow-file-access: true to config.yml");
         }
     }
 
