@@ -17,6 +17,10 @@ Usage: python -I mc.py <name> <command> [args]      (python3 on Linux/macOS)
   start | stop | restart [--reason TEXT]
   autoop                      ops every joiner; only on explicit request in the terminal
   backup X0 Z0 X1 Z1 [--every MINUTES] [--keep N]
+  ls [PATH]                   list files in the server directory
+  read PATH [--out FILE]      read a server file (prints to stdout, or saves to --out)
+  write PATH LOCAL_FILE       write a config/data file on the server (no jars)
+  upload-plugin LOCAL_JAR [--name NAME]   update an installed plugin through plugins/update/
 
 Per-server config and state live in ~/.claude/mc-attach/<name>/ (override with MC_ATTACH_HOME).
 The RCON password is read from server.properties and the Discord token from its file; neither is printed.
@@ -112,6 +116,61 @@ def _validate_world(world):
     if any(seg in ('', '.', '..') for seg in key.split('/')):
         raise ValueError(f'invalid world: {world!r}')
     return world
+
+
+MAX_FILE_WRITE = 100 * 1024 * 1024
+
+_WRITABLE_ROOT_FILES = {
+    'bukkit.yml', 'spigot.yml', 'paper.yml', 'purpur.yml', 'pufferfish.yml',
+    'commands.yml', 'permissions.yml', 'help.yml',
+}
+
+
+def _parse_relpath(raw, allow_empty=False):
+    if not raw:
+        if allow_empty:
+            return []
+        raise ValueError('missing path')
+    if any(c in raw for c in '\0\\:\u2028\u2029') or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in raw):
+        raise ValueError(f'invalid path: {raw!r}')
+    if raw.startswith('/'):
+        raise ValueError('path must be relative')
+    trimmed = raw[:-1] if allow_empty and raw.endswith('/') else raw
+    if not trimmed:
+        if allow_empty:
+            return []
+        raise ValueError(f'invalid path: {raw!r}')
+    parts = trimmed.split('/')
+    # Windows drops trailing dots and spaces, so "update." would be "update"
+    if any(p == '' or p.endswith(('.', ' ')) for p in parts):
+        raise ValueError(f'invalid path: {raw!r}')
+    return parts
+
+
+def _is_blocked_relpath(parts):
+    if len(parts) == 1 and parts[0].lower() == 'server.properties':
+        return True
+    return len(parts) >= 2 and parts[0].lower() == 'plugins' and parts[1].lower() == 'aiconnector'
+
+
+def _is_writable_relpath(parts):
+    # case sensitive, since a differently cased name is another file on Linux
+    if not parts:
+        return False
+    top = parts[0]
+    if len(parts) == 1:
+        return top in _WRITABLE_ROOT_FILES or (top.startswith('paper-') and top.endswith('.yml') and len(top) > len('paper-.yml'))
+    jar = parts[-1].lower().endswith('.jar')
+    if top == 'config':
+        return not jar
+    if top != 'plugins' or len(parts) < 3:
+        return False
+    sub = parts[1]
+    if sub.startswith('.') or sub.lower() == 'aiconnector':
+        return False
+    if sub.lower() == 'update':
+        return sub == 'update' and len(parts) == 3 and parts[2].endswith('.jar') and len(parts[2]) > 4
+    return not jar
 
 
 class RconError(OSError):
@@ -542,6 +601,121 @@ class Server:
         except (urllib.error.URLError, OSError):
             return False
 
+    def _check_real(self, path):
+        """Where a path really is. Raises if that is outside the server or blocked."""
+        root = os.path.realpath(self.dir)
+        real = os.path.realpath(path)
+        nroot, nreal = os.path.normcase(root), os.path.normcase(real)
+        if nreal != nroot and not nreal.startswith(os.path.join(nroot, '')):
+            raise ValueError('path is blocked')
+        plugin = os.path.realpath(os.path.join(root, 'plugins', 'AIConnector'))
+        props = os.path.join(root, 'server.properties')
+        # lower() since macOS ignores case too, which normcase does not know
+        low, blocked = real.lower(), plugin.lower()
+        if low == blocked or low.startswith(os.path.join(blocked, '')) or low == props.lower() \
+                or (os.path.exists(props) and os.path.exists(real) and os.path.samefile(real, props)):
+            raise ValueError('path is blocked')
+        return real
+
+    def _local_path(self, relpath, allow_empty=False, write=False):
+        parts = _parse_relpath(relpath, allow_empty=allow_empty)
+        if _is_blocked_relpath(parts):
+            raise ValueError('path is blocked')
+        if write and not _is_writable_relpath(parts):
+            raise ValueError('writing to this path is not allowed')
+        root = os.path.realpath(self.dir)
+        target = os.path.join(root, *parts) if parts else root
+        if write:
+            if os.path.islink(target):
+                raise ValueError('cannot write to a symbolic link')
+            # a link must not lead a write somewhere that could not be asked for directly
+            real = self._check_real(target)
+            if not _is_writable_relpath(os.path.relpath(real, root).split(os.sep)):
+                raise ValueError('writing to this path is not allowed')
+            return '/'.join(parts), real
+        if not os.path.exists(target):
+            raise ValueError(f'no such {"directory" if allow_empty else "file"}: {relpath}')
+        return '/'.join(parts), self._check_real(target)
+
+    def list_files(self, path=''):
+        rel, real_dir = self._local_path(path, allow_empty=True)
+        if not os.path.isdir(real_dir):
+            raise ValueError(f'not a directory: {path}')
+        prefix = rel.split('/') if rel else []
+        entries = []
+        for name in os.listdir(real_dir):
+            if _is_blocked_relpath(prefix + [name]):
+                continue
+            try:
+                real = self._check_real(os.path.join(real_dir, name))
+                st = os.stat(real)
+            except (OSError, ValueError):
+                continue
+            is_dir = os.path.isdir(real)
+            entries.append({'name': name, 'dir': is_dir, 'size': 0 if is_dir else st.st_size, 'modified': int(st.st_mtime * 1000)})
+        entries.sort(key=lambda e: (not e['dir'], e['name'].lower()))
+        return entries
+
+    def read_file(self, path):
+        _, real_file = self._local_path(path, allow_empty=False)
+        if not os.path.isfile(real_file):
+            raise ValueError(f'not a regular file: {path}')
+        look = lambda: (os.stat(real_file).st_size, os.stat(real_file).st_mtime_ns)
+        for attempt in range(4):
+            if attempt:
+                time.sleep(0.3)
+            before = look()
+            with open(real_file, 'rb') as f:
+                data = f.read()
+            if look() == before and len(data) == before[0]:
+                return data
+        if real_file.lower().endswith('.log'):   # logs only grow, so part of one is fine
+            return data
+        raise ValueError(f'the server keeps writing to this file: {path}')
+
+    def write_file(self, path, data):
+        import shutil, uuid
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        rel, target = self._local_path(path, allow_empty=False, write=True)
+        if os.path.isdir(target):
+            raise ValueError(f'target is a directory: {path}')
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = os.path.join(os.path.dirname(target), f'.aiconnector-{uuid.uuid4().hex}.tmp')
+        try:
+            with open(tmp, 'xb') as f:
+                f.write(data)
+            if os.path.exists(target):
+                shutil.copymode(target, tmp)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return {'path': rel, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+    def upload_plugin(self, local_jar, name=None):
+        import zipfile
+        if not os.path.isfile(local_jar):
+            raise ValueError(f'local file not found: {local_jar}')
+        jar_name = name or os.path.basename(local_jar)
+        if '/' in jar_name or '\\' in jar_name or ':' in jar_name:
+            raise ValueError(f'invalid plugin jar name: {jar_name!r}')
+        # Paper skips a plugin whose file ends in .JAR
+        if not jar_name.endswith('.jar') or len(jar_name) <= 4:
+            raise ValueError(f'plugin file must end with .jar (lowercase): {jar_name!r}')
+        try:
+            with zipfile.ZipFile(local_jar) as z:
+                if not {'plugin.yml', 'paper-plugin.yml'} & set(z.namelist()):
+                    raise ValueError(f'not a plugin jar (no plugin.yml): {local_jar}')
+        except zipfile.BadZipFile:
+            raise ValueError(f'not a jar file: {local_jar}') from None
+        with open(local_jar, 'rb') as f:
+            data = f.read()
+        return self.write_file(f'plugins/update/{jar_name}', data)
+
 
 class ConnectorError(OSError):
     """The connector answered, but with an error."""
@@ -598,11 +772,17 @@ class RemoteServer(Server):
             self._cache.cleanup()
             self._cache = None
 
-    def request(self, method, path, body=None, timeout=90):
+    def request(self, method, path, body=None, timeout=90, headers=None, raw_body=None):
         conn = self.connect(timeout)
         try:
-            data = json.dumps(body).encode() if body is not None else None
-            conn.request(method, path, data, {'Authorization': 'Bearer ' + self._token})
+            if raw_body is not None:
+                data = raw_body
+            else:
+                data = json.dumps(body).encode() if body is not None else None
+            req_headers = {'Authorization': 'Bearer ' + self._token}
+            if headers:
+                req_headers.update(headers)
+            conn.request(method, path, data, req_headers)
             r = conn.getresponse()
             data = r.read()
             want = r.getheader('X-SHA256')
@@ -915,6 +1095,56 @@ class RemoteServer(Server):
 
     def start(self, wait=400):
         raise SystemExit('a remote server cannot be started from here; start it on its own machine')
+
+    def _file_error(self, code, data):
+        try:
+            error = json.loads(data).get('error')
+        except (ValueError, AttributeError):
+            error = f'HTTP {code}'
+        if code in (401, 429):
+            return self._auth_error(code, error)
+        if code == 403 and error and ('turned off in the server console' in error or error == 'address not allowed'):
+            return self._auth_error(code, error)
+        return ConnectorError(f'connector error {code}: {error}')
+
+    def list_files(self, path=''):
+        from urllib.parse import quote
+        q = f'/v1/files?path={quote(path, safe="")}' if path else '/v1/files'
+        code, data = self.request('GET', q, timeout=90)
+        if code != 200:
+            raise self._file_error(code, data)
+        try:
+            return json.loads(data)['entries']
+        except (ValueError, KeyError):
+            raise ConnectorError(f'bad answer from the server (HTTP {code})') from None
+
+    def read_file(self, path):
+        from urllib.parse import quote
+        code, data = self.request('GET', f'/v1/file?path={quote(path, safe="")}', timeout=180)
+        if code != 200:
+            raise self._file_error(code, data)
+        return data
+
+    def write_file(self, path, data):
+        from urllib.parse import quote
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        if len(data) > MAX_FILE_WRITE:
+            raise ValueError(f'file too big ({len(data)} bytes, the limit is {MAX_FILE_WRITE})')
+        digest = hashlib.sha256(data).hexdigest()
+        code, resp = self.request(
+            'PUT',
+            f'/v1/file?path={quote(path, safe="")}',
+            timeout=300,
+            headers={'Content-Type': 'application/octet-stream', 'X-SHA256': digest},
+            raw_body=data,
+        )
+        if code != 200:
+            raise self._file_error(code, resp)
+        try:
+            return json.loads(resp)
+        except ValueError:
+            raise ConnectorError(f'bad answer from the server (HTTP {code})') from None
 
 
 def blocks(server, a, b=None, world='minecraft:overworld'):
@@ -1554,6 +1784,17 @@ def main():
         b.add_argument(n, type=int)
     b.add_argument('--every', type=int, default=30)
     b.add_argument('--keep', type=int, default=12)
+    ls_p = sub.add_parser('ls')
+    ls_p.add_argument('path', nargs='?', default='')
+    rd_p = sub.add_parser('read')
+    rd_p.add_argument('path')
+    rd_p.add_argument('--out')
+    wr_p = sub.add_parser('write')
+    wr_p.add_argument('path')
+    wr_p.add_argument('local_file')
+    up_p = sub.add_parser('upload-plugin')
+    up_p.add_argument('local_jar')
+    up_p.add_argument('--name', dest='jar_name')  # name is the server
     a = ap.parse_args()
 
     try:
@@ -1713,8 +1954,64 @@ def main():
             autoop(sv)
         elif a.command == 'backup':
             backup(sv, a.x0, a.z0, a.x1, a.z1, max(a.every, 1), a.keep)
-    except (AuthError, DisabledError, RconError, ValueError) as e:
+        elif a.command == 'ls':
+            for e in sv.list_files(a.path):
+                stamp = time.strftime('%Y-%m-%d %H:%M', time.localtime(e['modified'] / 1000))
+                if e['dir']:
+                    print(f'd {"-":>10}  {stamp}  {e["name"]}/')
+                else:
+                    print(f'f {e["size"]:>10}  {stamp}  {e["name"]}')
+        elif a.command == 'read':
+            data = sv.read_file(a.path)
+            if a.out:
+                out_dir = os.path.dirname(os.path.abspath(a.out))
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+                tmp = f'{a.out}.{os.getpid()}.tmp'
+                try:
+                    with open(tmp, 'wb') as f:
+                        f.write(data)
+                    os.replace(tmp, a.out)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                print(f'saved {a.out} ({len(data)} bytes)')
+            else:
+                try:
+                    if b'\0' in data:
+                        raise ValueError
+                    data.decode('utf-8')
+                except ValueError:
+                    raise SystemExit(f'{a.path} is not UTF-8 text, save it with --out FILE') from None
+                sys.stdout.flush()
+                sys.stdout.buffer.write(data)  # as it is, without changing line endings
+        elif a.command == 'write':
+            if not os.path.isfile(a.local_file):
+                raise SystemExit(f'local file not found: {a.local_file}')
+            with open(a.local_file, 'rb') as f:
+                data = f.read()
+            res = sv.write_file(a.path, data)
+            print(f'wrote {res["path"]} ({res["size"]} bytes, sha256={res["sha256"][:12]})')
+        elif a.command == 'upload-plugin':
+            res = sv.upload_plugin(a.local_jar, name=a.jar_name)
+            print(f'uploaded {res["path"]} ({res["size"]} bytes, sha256={res["sha256"][:12]})')
+            if res.get('installed'):
+                print(f'{res["plugin"]} gets replaced on the next restart')
+            elif 'installed' in res:
+                print(f'WARNING: no loaded plugin is called {res["plugin"]}. Paper only updates installed plugins '
+                      'from plugins/update/, so a new one will not load')
+            else:
+                print('not checked: Paper uses it on the next restart only if a plugin with the same name is installed '
+                      'and settings.update-folder in bukkit.yml is "update"')
+    except (AuthError, DisabledError, RconError, ConnectorError, ValueError) as e:
         raise SystemExit(str(e)) from None
+    except OSError as e:
+        if a.command not in ('ls', 'read', 'write', 'upload-plugin'):
+            raise
+        raise SystemExit(f'{a.command} failed: {e}') from None
 
 
 if __name__ == '__main__':
