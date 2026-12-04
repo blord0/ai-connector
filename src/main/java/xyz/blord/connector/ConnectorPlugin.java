@@ -612,8 +612,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             getSLF4JLogger().info("{} was stopped by another plugin: {}", who, command);
             return null;
         }
-        event.getPlayer().sendMessage(Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
-                .append(Component.text("I can't tell if you're allowed to use /" + changed.split("\\s+", 2)[0]
+        event.getPlayer().sendMessage(Component.empty().append(credentials.tokens().inNameColor(client, "[" + shownName(client) + "]"))
+                .append(Component.text(" ")).append(Component.text("I can't tell if you're allowed to use /" + changed.split("\\s+", 2)[0]
                 + ", so I'm running it as you. I can't see what it replies.", NamedTextColor.WHITE)));
         getSLF4JLogger().info("{} ran as the player: {}", who, changed);
         try {
@@ -640,8 +640,8 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             throws Exception {
         String shown = message.replaceAll("[\\p{Cntrl}\\u00a7\\u2028\\u2029]", " ");
         TextColor resolved = Tokens.color(color.toLowerCase(Locale.ROOT));
-        Component line = Component.text("[" + shownName(client) + "] ", credentials.tokens().nameColor(client))
-                .append(Component.text(shown, resolved == null ? NamedTextColor.WHITE : resolved));
+        Component line = Component.empty().append(credentials.tokens().inNameColor(client, "[" + shownName(client) + "]"))
+                .append(Component.text(" ")).append(Component.text(shown, resolved == null ? NamedTextColor.WHITE : resolved));
         return sync(stillAllowed, () -> {
             Player player = to == null ? null : Bukkit.getPlayer(to);
             if (to != null && player == null) {

@@ -1,5 +1,7 @@
 package xyz.blord.connector;
 
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.TextComponent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
 import com.google.gson.Gson;
@@ -30,6 +32,8 @@ final class Tokens {
     private static final int ID_LENGTH = 32;
     private static final String PREFIX = "Bearer ";
     private static final String DEFAULT_COLOR = "aqua";
+    /** Colors that tokens with these names (in lower case) start with. */
+    private static final Map<String, String> DEFAULT_COLORS = Map.of("chat", "#10a37f", "claude", "#d97757", "gemini", "#4285f4");
 
     /** Phrase is what players say to talk to the one with this token. Color is that of its name in chat. */
     private record Entry(String hash, String phrase, String color) {
@@ -57,7 +61,7 @@ final class Tokens {
             for (Map.Entry<String, Entry> entry : saved.entrySet()) {
                 if (!validName(entry.getKey()) || entry.getValue() == null || entry.getValue().hash() == null
                         || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validStoredPhrase(entry.getValue().phrase())
-                        || color(entry.getValue().color()) == null) {
+                        || !validNameColor(entry.getValue().color())) {
                     throw new IOException(file + " was changed by something else");
                 }
             }
@@ -79,10 +83,25 @@ final class Tokens {
                 : NamedTextColor.NAMES.value(color);
     }
 
-    /** The color of a token's name, aqua if the token is gone. */
-    TextColor nameColor(String name) {
+    /** A color, or a gradient like #rrggbb-#rrggbb. */
+    private static boolean validNameColor(String color) {
+        return color.matches("#[0-9a-fA-F]{6}-#[0-9a-fA-F]{6}") || color(color) != null;
+    }
+
+    /** Text in the color of a token's name, aqua if the token is gone. */
+    Component inNameColor(String name, String text) {
         Entry entry = hashes.get(name);
-        return color(entry == null ? DEFAULT_COLOR : entry.color());
+        String color = entry == null ? DEFAULT_COLOR : entry.color();
+        if (!color.contains("-")) {
+            return Component.text(text, color(color));
+        }
+        TextColor from = color(color.substring(0, 7));
+        TextColor to = color(color.substring(8));
+        TextComponent.Builder line = Component.text();
+        for (int i = 0; i < text.length(); i++) {
+            line.append(Component.text(text.charAt(i), TextColor.lerp((float) i / Math.max(1, text.length() - 1), from, to)));
+        }
+        return line.build();
     }
 
     /** Changes the color right away. */
@@ -91,8 +110,8 @@ final class Tokens {
         if (entry == null) {
             return false;
         }
-        if (color(color) == null) {
-            throw new IllegalStateException("A color is a name like gold or dark_red, or #rrggbb");
+        if (!validNameColor(color)) {
+            throw new IllegalStateException("A color is a name like gold or dark_red, #rrggbb, or #rrggbb-#rrggbb for a gradient");
         }
         Map<String, Entry> changed = new TreeMap<>(hashes);
         changed.put(name, new Entry(entry.hash(), entry.phrase(), color));
@@ -215,7 +234,8 @@ final class Tokens {
         new SecureRandom().nextBytes(bytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         Map<String, Entry> changed = new TreeMap<>(hashes);
-        changed.put(name, new Entry(hash(token), phrase, DEFAULT_COLOR));
+        changed.put(name, new Entry(hash(token), phrase,
+                DEFAULT_COLORS.getOrDefault(name.toLowerCase(Locale.ROOT), DEFAULT_COLOR)));
         save(changed);
         return token;
     }

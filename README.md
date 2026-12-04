@@ -19,7 +19,7 @@ If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.htt
 
 If an AI is acting up, `aiconnector disable <name>` turns it off without deleting its token. It stops getting chat and its commands get refused, until you do `aiconnector enable <name>` or restart the server. Chat from while it was off isn't sent to it later. Tab complete only shows the AIs that are connected right now
 
-`aiconnector edit <name> color <color>` changes the color of its name in chat (`gold`, `dark_red` or `#ff8800`, it's `aqua` to start with), and `aiconnector edit <name> name <new name>` renames it without making a new token
+`aiconnector edit <name> color <color>` changes the color of its name in chat (`gold`, `dark_red`, `#ff8800`, or `#ff8800-#8800ff` for a gradient, it's `aqua` to start with, but `chat`, `claude` and `gemini` start with their own colors), and `aiconnector edit <name> name <new name>` renames it without making a new token
 
 All of that is kept in `plugins/AIConnector`, with the `.json`s in `connections`. So anyone who can upload files to your server can add themselves, but they could also just upload a plugin that gives them OP. The key for the encryption is in there too, so someone who can only read your files (like from a backup) could copy a `.json` you left there, or pretend to be your server if they can get in between
 
