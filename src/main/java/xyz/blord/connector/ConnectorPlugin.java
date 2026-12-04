@@ -33,6 +33,7 @@ import org.bukkit.permissions.PermissionDefault;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.Path;
@@ -65,6 +66,10 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private static final List<String> PERMISSION_MANAGERS = List.of("LuckPerms", "PermissionsEx", "GroupManager",
             "UltraPermissions", "bPermissions", "PowerRanks", "zPermissions");
 
+    private record LoadedConfig(String bind, int port, Set<InetAddress> allowedIps, boolean regionDownload,
+                                boolean fileAccess) {
+    }
+
     private final EventLog events = new EventLog();
     private final CommandQueue queue = new CommandQueue();
     final LoadedAreas areas = new LoadedAreas(this);
@@ -72,22 +77,24 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
     private final Map<String, Map<UUID, Long>> asked = new HashMap<>();
     private ConnectorServer server;
     private Credentials credentials;
-    private boolean fileAccess;
+    private String boundHost;
+    private int boundPort;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         Path folder = getDataFolder().toPath();
-        int port = getConfig().getInt("port");
         try {
-            checkConfig();
+            LoadedConfig config = loadConfig();
             credentials = Credentials.loadOrCreate(folder.toAbsolutePath().normalize());
             server = new ConnectorServer(this, credentials, events,
-                    getConfig().getString("bind", "127.0.0.1"), port,
-                    allowedIps(),
-                    getConfig().getBoolean("allow-region-download"),
-                    fileAccess);
+                    config.bind(), config.port(),
+                    config.allowedIps(),
+                    config.regionDownload(),
+                    config.fileAccess());
             server.start();
+            boundHost = config.bind();
+            boundPort = config.port();
         } catch (Exception e) {
             getSLF4JLogger().error("Could not open the port", e);
             getServer().getPluginManager().disablePlugin(this);
@@ -102,7 +109,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             areas.forgetOld();
             pruneAsked();
         }, 1200, 1200);
-        getSLF4JLogger().info("Listening on {}:{}", getConfig().getString("bind", "127.0.0.1"), port);
+        getSLF4JLogger().info("Listening on {}:{}", boundHost, boundPort);
         if (credentials.tokens().list().isEmpty()) {
             getSLF4JLogger().info("Nobody can connect yet. Type in this console: aiconnector add <name>");
         }
@@ -112,18 +119,36 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
      * Bukkit quietly uses the defaults for a broken config or a missing option. That must not happen with the ones
      * that keep people out, because their defaults let everyone in.
      */
-    private void checkConfig() throws IOException {
+    private LoadedConfig loadConfig() throws IOException {
         YamlConfiguration config = new YamlConfiguration();
         try {
             config.load(getDataFolder().toPath().resolve("config.yml").toFile());
         } catch (InvalidConfigurationException e) {
             throw new IOException("config.yml can't be read: " + e.getMessage(), e);
         }
+        String bind = config.getString("bind", "127.0.0.1");
+        if (bind.isBlank()) {
+            throw new IOException("config.yml needs a bind address");
+        }
         if (!config.isInt("port") || config.getInt("port") < 1 || config.getInt("port") > 65535) {
             throw new IOException("config.yml needs port between 1 and 65535");
         }
+        int port = config.getInt("port");
         if (!config.isList("allowed-ips")) {
             throw new IOException("config.yml needs allowed-ips, like [\"1.2.3.4\"] (or [] for any address)");
+        }
+        List<?> rawIps = config.getList("allowed-ips");
+        if (rawIps == null || !rawIps.stream().allMatch(ip -> ip instanceof String)) {
+            throw new IOException("allowed-ips must be a list, like [\"1.2.3.4\"]");
+        }
+        Set<InetAddress> ips = new HashSet<>();
+        for (Object item : rawIps) {
+            String ip = (String) item;
+            try {
+                ips.add(InetAddress.ofLiteral(ip));
+            } catch (IllegalArgumentException e) {
+                throw new IOException("allowed-ips has an invalid IP address: " + ip, e);
+            }
         }
         if (!config.isBoolean("allow-region-download")) {
             throw new IOException("config.yml needs allow-region-download, true or false");
@@ -132,20 +157,11 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             throw new IOException("config.yml needs allow-file-access, true or false");
         }
         // a config from before this existed does not have it, and that must not turn it on
-        fileAccess = config.getBoolean("allow-file-access", false);
+        boolean fileAccess = config.getBoolean("allow-file-access", false);
         if (!config.contains("allow-file-access")) {
             getSLF4JLogger().info("File access is off. To turn it on, add allow-file-access: true to config.yml");
         }
-    }
-
-    /** Anything odd stops the plugin, because an empty list would let everyone in. */
-    private Set<String> allowedIps() throws IOException {
-        if (!(getConfig().get("allowed-ips") instanceof List<?> list) || !list.stream().allMatch(ip -> ip instanceof String)) {
-            throw new IOException("allowed-ips must be a list, like [\"1.2.3.4\"]");
-        }
-        Set<String> ips = new HashSet<>();
-        list.forEach(ip -> ips.add((String) ip));
-        return ips;
+        return new LoadedConfig(bind, port, Set.copyOf(ips), config.getBoolean("allow-region-download"), fileAccess);
     }
 
     @Override
@@ -173,7 +189,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
         List<String> options = List.of();
         if (args.length == 1) {
-            options = List.of("add", "edit", "phrase", "remove", "disable", "enable", "list");
+            options = List.of("add", "edit", "phrase", "remove", "disable", "enable", "list", "reload");
         } else if (args.length == 2 && server != null && (args[0].equalsIgnoreCase("disable") || args[0].equalsIgnoreCase("enable"))) {
             boolean off = args[0].equalsIgnoreCase("enable");
             options = server.connected().stream().filter(name -> server.isDisabled(name) == off).toList();
@@ -292,12 +308,87 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         return name + " is now called " + value + " and listens for \"" + tokens.phrase(value) + "\"";
     }
 
+    private String reloadAll() {
+        String configError = null;
+        boolean restartNeeded = false;
+        try {
+            LoadedConfig config = loadConfig();
+            reloadConfig();
+            if (server != null) {
+                server.updateConfig(config.allowedIps(), config.regionDownload(), config.fileAccess());
+            }
+            restartNeeded = !config.bind().equals(boundHost) || config.port() != boundPort;
+        } catch (IOException e) {
+            configError = e.getMessage();
+            getSLF4JLogger().warn("Could not reload config.yml: {}", configError);
+        }
+
+        String tokensError = null;
+        int tokenCount = 0;
+        try {
+            Set<String> off = new HashSet<>();
+            Set<String> removed = credentials.tokens().reload(renamed -> {
+                if (server == null) {
+                    return;
+                }
+                renamed.forEach((name, old) -> {
+                    if (server.isDisabled(old)) {
+                        off.add(name);
+                    }
+                });
+                renamed.keySet().forEach(name -> {
+                    if (!credentials.tokens().exists(name)) {
+                        server.forget(name); // nothing said before is for the new name
+                    }
+                });
+                off.forEach(name -> server.setDisabled(name, true));
+            });
+            for (String name : removed) {
+                areas.releaseAll(name);
+                asked.remove(name);
+                if (server != null && !off.contains(name)) {
+                    server.forget(name);
+                }
+            }
+            events.wake();
+            tokenCount = credentials.tokens().list().size();
+        } catch (IOException | IllegalStateException e) {
+            tokensError = e.getMessage();
+            getSLF4JLogger().warn("Could not reload tokens.json: {}", tokensError);
+        }
+
+        if (configError != null && tokensError != null) {
+            return "Reload failed: config.yml (" + configError + "); tokens.json (" + tokensError
+                    + "). Keeping current config and tokens";
+        }
+        String tokenLabel = tokenCount == 1 ? "1 token" : tokenCount + " tokens";
+        String restartNote = restartNeeded
+                ? " Still listening on " + boundHost + ":" + boundPort
+                        + "; changes to bind, port, or TLS certificates require a full server restart."
+                : " Changes to bind, port, or TLS certificates require a full server restart.";
+        if (configError != null) {
+            getSLF4JLogger().info("Reloaded tokens.json ({}) in the console", tokenLabel);
+            return "Reloaded tokens.json (" + tokenLabel + "), but config.yml failed to reload (" + configError
+                    + "); keeping current config";
+        }
+        if (tokensError != null) {
+            getSLF4JLogger().info("Reloaded config.yml in the console");
+            return "Reloaded config.yml, but tokens.json failed to reload (" + tokensError
+                    + "); keeping current tokens." + restartNote;
+        }
+        getSLF4JLogger().info("Reloaded config.yml and tokens.json ({}) in the console", tokenLabel);
+        return "Reloaded config.yml and tokens.json (" + tokenLabel + ")." + restartNote;
+    }
+
     private String manageTokens(List<String> args) throws IOException {
         Tokens tokens = credentials.tokens();
         String sub = args.isEmpty() ? "" : args.getFirst().toLowerCase(Locale.ROOT);
         String name = args.size() == 2 ? args.get(1) : null;
         if (args.size() == 1 && sub.equals("list")) {
             return "Tokens: " + String.join(", ", tokens.list());
+        }
+        if (args.size() == 1 && sub.equals("reload")) {
+            return reloadAll();
         }
         if (args.size() >= 3 && sub.equals("phrase")) {
             String phrase = String.join(" ", args.subList(2, args.size()));
@@ -308,6 +399,9 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             return editToken(args.get(1), args.get(2), args.get(3));
         }
         if (args.size() >= 2 && Tokens.validName(args.get(1)) && sub.equals("add")) {
+            if (server != null && getConfig().getInt("port") != boundPort) {
+                return "The port in config.yml was changed, restart the server before adding a token";
+            }
             name = args.get(1);
             String phrase = args.size() == 2 ? name : String.join(" ", args.subList(2, args.size()));
             String host = getConfig().getString("public-host", "");
@@ -349,7 +443,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             }
             return "Removed, it does not work anymore";
         }
-        return "aiconnector <add <name> [phrase] | edit <name> <color|name> <value> | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list>";
+        return "aiconnector <add <name> [phrase] | edit <name> <color|name> <value> | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list | reload>";
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)

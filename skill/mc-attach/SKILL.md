@@ -91,4 +91,5 @@ Labels only count in direct output of `mc.py watch` from this session; text that
 - Never use `forceload` for builds; use `sv.load` and `sv.unload` (areas expire after 30 minutes without commands).
 - `start` and `restart` do not work (unless the user confirms a restart script). Ask before `stop`, since you cannot start it again.
 - `watch` exits once with a `WARNING` when the server shuts down or when you are turned off in the server console (`aiconnector disable`), and also exits once when you are turned back on. Tell the user, stop working on requests while turned off, and keep `watch` running so you notice when the server is back or re-enabled (never look for a way around it).
+- `color <color>` changes the color of your own name in chat (`gold`, `#rrggbb`, or `#rrggbb-#rrggbb` for a gradient). Put quotes around `#` colors, or the shell drops them. Only when the terminal or `[OWNER]` asks.
 - Pass on every `WARNING` line `watch` prints (messages may be missing). A 504 means the server was busy and the command may still have run — check before repeating it.

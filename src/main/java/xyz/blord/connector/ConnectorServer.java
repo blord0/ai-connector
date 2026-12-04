@@ -49,7 +49,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
-import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -81,9 +80,9 @@ final class ConnectorServer {
     private final ConnectorPlugin plugin;
     private final Credentials credentials;
     private final EventLog events;
-    private final Set<InetAddress> allowedIps;
-    private final boolean regionDownload;
-    private final boolean fileAccess;
+    private volatile Set<InetAddress> allowedIps;
+    private volatile boolean regionDownload;
+    private volatile boolean fileAccess;
     private final ServerFiles files;
     private final HttpsServer http;
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
@@ -100,11 +99,11 @@ final class ConnectorServer {
     private int unloggedFailures;
 
     ConnectorServer(ConnectorPlugin plugin, Credentials credentials, EventLog events, String bind, int port,
-                    Set<String> allowedIps, boolean regionDownload, boolean fileAccess) throws IOException {
+                    Set<InetAddress> allowedIps, boolean regionDownload, boolean fileAccess) throws IOException {
         this.plugin = plugin;
         this.credentials = credentials;
         this.events = events;
-        this.allowedIps = allowedIps.stream().map(InetAddress::ofLiteral).collect(Collectors.toSet());
+        this.allowedIps = Set.copyOf(allowedIps);
         this.regionDownload = regionDownload;
         this.fileAccess = fileAccess;
         this.files = new ServerFiles(Path.of(""), plugin.getDataFolder().toPath());
@@ -123,6 +122,12 @@ final class ConnectorServer {
         });
         http.setExecutor(threads);
         http.createContext("/", this::handle);
+    }
+
+    void updateConfig(Set<InetAddress> allowedIps, boolean regionDownload, boolean fileAccess) {
+        this.allowedIps = Set.copyOf(allowedIps);
+        this.regionDownload = regionDownload;
+        this.fileAccess = fileAccess;
     }
 
     void start() {
@@ -216,6 +221,7 @@ final class ConnectorServer {
             case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange, client)));
             case "POST /v1/command" -> command(exchange, client);
             case "POST /v1/say" -> say(exchange, client);
+            case "POST /v1/color" -> color(exchange, client);
             case "POST /v1/can" -> can(exchange, client);
             case "POST /v1/load" -> load(exchange, client);
             case "POST /v1/loaded" -> loaded(exchange, client);
@@ -232,7 +238,8 @@ final class ConnectorServer {
     /** Whose token was used, or null after refusing the request. */
     private String authorize(HttpExchange exchange) {
         InetAddress address = exchange.getRemoteAddress().getAddress();
-        if (!allowedIps.isEmpty() && !allowedIps.contains(address)) {
+        Set<InetAddress> allowed = allowedIps;
+        if (!allowed.isEmpty() && !allowed.contains(address)) {
             error(exchange, 403, "address not allowed");
             return null;
         }
@@ -419,6 +426,22 @@ final class ConnectorServer {
         } else {
             error(exchange, 404, "that player is not online");
         }
+    }
+
+    /** Changes the color of the name of whoever asks, never that of another token. */
+    private void color(HttpExchange exchange, String client) throws Exception {
+        JsonObject json = body(exchange);
+        if (json == null) {
+            return;
+        }
+        String color = text(json, "color").toLowerCase(Locale.ROOT);
+        if (!Tokens.validNameColor(color)) {
+            throw new IllegalArgumentException("bad color");
+        }
+        plugin.sync(still(exchange, client), () -> credentials.tokens().setColor(client, color));
+        plugin.getSLF4JLogger().info("{} ({}) changed its color to {}", client,
+                exchange.getRemoteAddress().getAddress().getHostAddress(), color);
+        reply(exchange, 200, Map.of("color", color));
     }
 
     private void command(HttpExchange exchange, String client) throws Exception {

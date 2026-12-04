@@ -891,6 +891,9 @@ class RemoteServer(Server):
             raise self._auth_error(code, error)
         raise ConnectorError(f'connector error {code}: {error}')
 
+    def color(self, color):
+        self.call('POST', '/v1/color', {'color': color})
+
     def _need_strict_for(self):
         """Older plugins silently ignore ignoreBypass and run a whole batch after a refusal."""
         if not self.status().get('strictFor'):
@@ -1771,6 +1774,7 @@ def main():
     s = sub.add_parser('say')
     s.add_argument('text')
     s.add_argument('--to', default='@a')
+    sub.add_parser('color').add_argument('color', help='gold, "#rrggbb" or "#rrggbb-#rrggbb" (with quotes), remote servers only')
     sub.add_parser('discord').add_argument('text')
     w = sub.add_parser('watch')
     w.add_argument('--owner', action='append', default=[])
@@ -1924,6 +1928,11 @@ def main():
             if reply and reply.strip():
                 sys.exit(f'NOT SENT: {reply.strip()}')       # tellraw is silent when it works
             print('sent')
+        elif a.command == 'color':
+            if not isinstance(sv, RemoteServer):
+                raise SystemExit('only remote servers have name colors')
+            sv.color(a.color)
+            print('changed')
         elif a.command == 'discord':
             print('sent' if sv.discord(a.text) else 'not sent (not configured or failed)')
         elif a.command == 'watch':

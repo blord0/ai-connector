@@ -6,6 +6,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParseException;
 import com.google.gson.reflect.TypeToken;
 
 import java.io.IOException;
@@ -18,11 +19,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,7 +37,11 @@ final class Tokens {
     private static final String PREFIX = "Bearer ";
     private static final String DEFAULT_COLOR = "aqua";
     /** Colors that tokens with these names (in lower case) start with. */
-    private static final Map<String, String> DEFAULT_COLORS = Map.of("chat", "#10a37f", "claude", "#d97757", "gemini", "#4285f4");
+    private static final Map<String, String> DEFAULT_COLORS = Map.of(
+            "chat", "#10a37f-#5ce1b8",
+            "claude", "#d97757-#f4a261",
+            "gemini", "#4285f4-#9b72cb"
+    );
 
     /** Phrase is what players say to talk to the one with this token. Color is that of its name in chat. */
     private record Entry(String hash, String phrase, String color) {
@@ -48,28 +56,14 @@ final class Tokens {
     private volatile Map<String, Entry> hashes = Map.of();
     /** Name to precompiled phrase pattern, kept in sync with {@link #hashes}. */
     private volatile Map<String, Pattern> patterns = Map.of();
+    /** Whether a removed token may still be in the file. */
+    private boolean unsaved;
 
     Tokens(Path file) throws IOException {
         this.file = file;
         if (Files.exists(file)) {
             String text = Files.readString(file);
-            Map<String, Entry> saved = gson.fromJson(text, new TypeToken<Map<String, Entry>>() {
-            }.getType());
-            if (saved == null) {
-                throw new IOException(file + " is empty or broken");
-            }
-            for (Map.Entry<String, Entry> entry : saved.entrySet()) {
-                if (!validName(entry.getKey()) || entry.getValue() == null || entry.getValue().hash() == null
-                        || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validStoredPhrase(entry.getValue().phrase())
-                        || !validNameColor(entry.getValue().color())) {
-                    throw new IOException(file + " was changed by something else");
-                }
-            }
-            saved.forEach((name, entry) -> saved.forEach((other, its) -> {
-                if (!name.equals(other) && find(entry.phrase(), its.phrase()) >= 0) {
-                    throw new IllegalStateException(file + " has clashing phrases: " + name + " and " + other);
-                }
-            }));
+            Map<String, Entry> saved = parseAndValidate(text);
             publish(saved);
             if (!saved.isEmpty() && !text.contains("\"color\"")) {
                 writeFile(saved); // so the color can be seen in the file
@@ -77,14 +71,75 @@ final class Tokens {
         }
     }
 
+    /**
+     * Reloads tokens from disk, validating before publishing so a broken file leaves the current tokens untouched.
+     * Returns names of tokens that were removed or had their hash replaced.
+     * beforeSwitch gets the new and old names of renamed tokens, before they have the new ones.
+     */
+    synchronized Set<String> reload(Consumer<Map<String, String>> beforeSwitch) throws IOException {
+        if (unsaved) {
+            throw new IOException("a removed token could not be saved, change another token first to save it");
+        }
+        if (!Files.exists(file) && !hashes.isEmpty()) {
+            throw new IOException(file + " is missing");
+        }
+        Map<String, Entry> loaded = Files.exists(file) ? parseAndValidate(Files.readString(file)) : Map.of();
+        Set<String> removed = new HashSet<>();
+        for (Map.Entry<String, Entry> previous : hashes.entrySet()) {
+            Entry next = loaded.get(previous.getKey());
+            if (next == null || !previous.getValue().hash().equals(next.hash())) {
+                removed.add(previous.getKey());
+            }
+        }
+        Map<String, String> renamed = new TreeMap<>();
+        loaded.forEach((name, entry) -> hashes.forEach((old, previous) -> {
+            if (!name.equals(old) && entry.hash().equals(previous.hash())) {
+                renamed.put(name, old);
+            }
+        }));
+        beforeSwitch.accept(renamed);
+        publish(loaded);
+        return removed;
+    }
+
+    private Map<String, Entry> parseAndValidate(String text) throws IOException {
+        Map<String, Entry> saved;
+        try {
+            saved = gson.fromJson(text, new TypeToken<Map<String, Entry>>() {
+            }.getType());
+        } catch (JsonParseException e) {
+            throw new IOException(file + " is not valid JSON: " + e.getMessage(), e);
+        }
+        if (saved == null) {
+            throw new IOException(file + " is empty or broken");
+        }
+        Set<String> seenNames = new HashSet<>();
+        for (Map.Entry<String, Entry> entry : saved.entrySet()) {
+            if (!validName(entry.getKey()) || entry.getValue() == null || entry.getValue().hash() == null
+                    || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validStoredPhrase(entry.getValue().phrase())
+                    || !validNameColor(entry.getValue().color())) {
+                throw new IOException(file + " was changed by something else");
+            }
+            if (!seenNames.add(entry.getKey().toLowerCase(Locale.ROOT))) {
+                throw new IOException(file + " has duplicate token names: " + entry.getKey());
+            }
+        }
+        saved.forEach((name, entry) -> saved.forEach((other, its) -> {
+            if (!name.equals(other) && find(entry.phrase(), its.phrase()) >= 0) {
+                throw new IllegalStateException(file + " has clashing phrases: " + name + " and " + other);
+            }
+        }));
+        return saved;
+    }
+
     /** A color by name, like gold, or as #rrggbb. Null if it is neither. */
     static TextColor color(String color) {
-        return color.startsWith("#") ? color.length() == 7 ? TextColor.fromHexString(color) : null
+        return color.startsWith("#") ? color.matches("#[0-9a-fA-F]{6}") ? TextColor.fromHexString(color) : null
                 : NamedTextColor.NAMES.value(color);
     }
 
     /** A color, or a gradient like #rrggbb-#rrggbb. */
-    private static boolean validNameColor(String color) {
+    static boolean validNameColor(String color) {
         return color.matches("#[0-9a-fA-F]{6}-#[0-9a-fA-F]{6}") || color(color) != null;
     }
 
@@ -247,6 +302,7 @@ final class Tokens {
             return false;
         }
         publish(changed); // first, so it stops working even if saving fails
+        unsaved = true;
         writeFile(changed);
         return true;
     }
@@ -305,6 +361,7 @@ final class Tokens {
         } catch (AtomicMoveNotSupportedException e) {
             Files.move(unfinished, file, StandardCopyOption.REPLACE_EXISTING);
         }
+        unsaved = false;
     }
 
     private void publish(Map<String, Entry> changed) {

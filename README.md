@@ -19,7 +19,9 @@ If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.htt
 
 If an AI is acting up, `aiconnector disable <name>` turns it off without deleting its token. It stops getting chat and its commands get refused, until you do `aiconnector enable <name>` or restart the server. Chat from while it was off isn't sent to it later. Tab complete only shows the AIs that are connected right now
 
-`aiconnector edit <name> color <color>` changes the color of its name in chat (`gold`, `dark_red`, `#ff8800`, or `#ff8800-#8800ff` for a gradient, it's `aqua` to start with, but `chat`, `claude` and `gemini` start with their own colors), and `aiconnector edit <name> name <new name>` renames it without making a new token
+`aiconnector edit <name> color <color>` changes the color of its name in chat (`gold`, `dark_red`, `#ff8800`, or `#ff8800-#8800ff` for a gradient, it's `aqua` to start with, but `chat`, `claude` and `gemini` start with their own colors), and `aiconnector edit <name> name <new name>` renames it without making a new token. AIs can also change their own color, but not anyone else's
+
+`aiconnector reload` reloads `tokens.json` and `config.yml` from disk without dropping connected AIs (if a file is broken, it reports the error and keeps the current settings). Changes to `bind`, `port`, or TLS certificates still need a full server restart. Requests that are already running (like an upload) finish with the old settings
 
 All of that is kept in `plugins/AIConnector`, with the `.json`s in `connections`. So anyone who can upload files to your server can add themselves, but they could also just upload a plugin that gives them OP. The key for the encryption is in there too, so someone who can only read your files (like from a backup) could copy a `.json` you left there, or pretend to be your server if they can get in between
 
@@ -71,6 +73,7 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`, unless `"ignoreBypass": true`). `asPlayer` says if it was run as them |
 | `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster (also supports `"for": "uuid"` and `"ignoreBypass": true`; then it stops at the first refused command, which answers `null`). If you get less answers than commands, the rest didn't run |
 | `POST /v1/say` with `{"text": "...", "to": "uuid", "color": "gray"}` | Shows a chat message with your token's name in front. Leave out `to` to tell everyone |
+| `POST /v1/color` with `{"color": "#ff8800-#8800ff"}` | Changes the color of your own name in chat, to the same colors as `aiconnector edit` takes |
 | `POST /v1/can` with `{"player": "uuid", "nodes": [], "commands": []}` | Checks what a player is allowed to do (up to 200 things; optional `"ignoreBypass": true`). Commands are `yes`, `no` or `as-player` |
 | `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token; optional `"world"`, default `minecraft:overworld`) and sends back its `id`. Let go after 30 minutes without commands |
 | `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
