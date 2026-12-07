@@ -1,6 +1,7 @@
 package xyz.blord.connector;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContextBuilder;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import org.bukkit.Bukkit;
@@ -10,6 +11,7 @@ import org.bukkit.command.PluginIdentifiableCommand;
 import org.bukkit.entity.Player;
 import org.bukkit.permissions.Permission;
 import org.bukkit.permissions.PermissionAttachmentInfo;
+import org.bukkit.permissions.PermissionDefault;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -20,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /** Answers what a player may do. Call it on the main thread. */
@@ -37,6 +40,9 @@ final class Permissions {
 
     private static final Pattern RUN = Pattern.compile("\\srun\\s+");
     private static final String VANILLA = "org.bukkit.craftbukkit.command.VanillaCommandWrapper";
+    private static final String PLUGIN_BRIGADIER = "io.papermc.paper.command.brigadier.PluginVanillaCommandWrapper";
+    /** What a part of a command has when it has no check of its own: Brigadier gives all of them the same one. */
+    private static final Predicate<?> NO_CHECK = LiteralArgumentBuilder.literal("x").getRequirement();
 
     private Permissions() {
     }
@@ -110,6 +116,79 @@ final class Permissions {
     }
 
     /**
+     * For restricted agents: whether a normal player could run this, one who is not OP and has only what everyone
+     * gets by default, and the player who asked may run it too. It then only runs as the player who asked, never as
+     * the console. Plugin commands only count when a permission everyone has is known to fit them.
+     */
+    static boolean normalCanRun(Player player, String commandLine) {
+        if (canRun(player, commandLine, true) == Answer.NO) {
+            return false;
+        }
+        String line = clean(commandLine);
+        if (line.contains("@") && !forEveryone("minecraft.command.selector")) {
+            return false;
+        }
+        for (String part : RUN.split(line)) {
+            String[] words = part.strip().split("\\s+");
+            Command command = Bukkit.getCommandMap().getCommand(words[0].toLowerCase(Locale.ROOT));
+            if (command == null) {
+                return false;
+            }
+            String permission = command.getPermission();
+            boolean open = permission == null || Arrays.stream(permission.split(";")).anyMatch(Permissions::forEveryone);
+            if (!open) {
+                return false;
+            }
+            if (isVanilla(command)) {
+                // the parts after the name were checked for the asking player, who may be OP. Paper checks those
+                // parts in code that can't be read from here, so any part with a check of its own is a no
+                if (hasOwnChecks(command, words, 1)) {
+                    return false;
+                }
+            } else {
+                // OPs have every permission a plugin checks without registering it, so nothing here can tell
+                if (player.isOp() || !(command instanceof PluginIdentifiableCommand owned)) {
+                    return false;
+                }
+                // a plugin's Brigadier command: every part, the command itself too, must have no check of its own
+                if (command.getClass().getName().equals(PLUGIN_BRIGADIER) && hasOwnChecks(command, words, 0)) {
+                    return false;
+                }
+                // every permission that fits has to be one everyone has, and one has to fit
+                Set<String> known = known(player, owned.getPlugin());
+                Set<String> fitting = fitting(known, owned.getPlugin(), command, words);
+                if (fitting.isEmpty() || !fitting.stream().allMatch(Permissions::forEveryone)) {
+                    return false;
+                }
+                // and the player must not have more below them, like homes.home.others below homes.home
+                boolean more = known.stream().anyMatch(node -> !forEveryone(node) && hasNode(player, node)
+                        && fitting.stream().anyMatch(fit -> node.startsWith(fit + ".")));
+                if (more) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether any part of a Brigadier command, from a position on, has a check of its own, or the command could not
+     * be read. A check can't be read from here, so any check counts.
+     */
+    private static boolean hasOwnChecks(Command command, String[] words, int from) {
+        List<ParsedCommandNode<?>> nodes = parse(command, words);
+        return nodes == null || nodes.isEmpty() // nothing read means nothing checked
+                || nodes.stream().skip(from).anyMatch(node -> node.getNode().getRequirement() != NO_CHECK);
+    }
+
+    /** Whether every player who is not OP has this permission, without a permission plugin giving it. */
+    private static boolean forEveryone(String node) {
+        Permission permission = Bukkit.getPluginManager().getPermission(node.strip());
+        return permission != null && (permission.getDefault() == PermissionDefault.TRUE
+                || permission.getDefault() == PermissionDefault.NOT_OP);
+    }
+
+    /**
      * A plugin can replace one of Minecraft's commands (Essentials' give for give, while minecraft:give stays).
      * Then a permission for either of the two is enough, whichever name was used. Two plugins' commands never count
      * for each other.
@@ -149,30 +228,45 @@ final class Permissions {
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static Answer inside(Player player, Command command, String[] words) {
+        List<ParsedCommandNode<?>> nodes = parse(command, words);
+        if (nodes == null) {
+            return Answer.AS_PLAYER;
+        }
+        try {
+            Object asPlayer = command.getClass().getMethod("getListener", CommandSender.class).invoke(null, player);
+            for (ParsedCommandNode node : nodes.subList(Math.min(1, nodes.size()), nodes.size())) { // the command itself was checked already
+                if (!node.getNode().canUse(asPlayer)) {
+                    return Answer.NO;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            JavaPlugin.getPlugin(ConnectorPlugin.class).getSLF4JLogger().warn("Could not check {}", words[0], e);
+            return Answer.AS_PLAYER;
+        }
+        return nodes.isEmpty() ? Answer.AS_PLAYER : Answer.YES; // nothing was read, so nothing was checked
+    }
+
+    /** The parts of one of Minecraft's commands, read as the console would. Null if it could not be read. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static List<ParsedCommandNode<?>> parse(Command command, String[] words) {
         try {
             // Paper has no API for this
             Method source = command.getClass().getMethod("getListener", CommandSender.class);
             Object server = Bukkit.getServer().getClass().getMethod("getServer").invoke(Bukkit.getServer());
             Object commands = server.getClass().getMethod("getCommands").invoke(server);
             CommandDispatcher dispatcher = (CommandDispatcher) commands.getClass().getMethod("getDispatcher").invoke(commands);
-            Object asPlayer = source.invoke(null, player);
             String[] line = words.clone();
             line[0] = line[0].toLowerCase(Locale.ROOT);
             CommandContextBuilder context = dispatcher.parse(String.join(" ", line),
                     source.invoke(null, Bukkit.getConsoleSender())).getContext();
-            boolean first = true; // the command itself was checked already
+            List<ParsedCommandNode<?>> nodes = new ArrayList<>();
             for (; context != null; context = context.getChild()) {
-                for (ParsedCommandNode node : (List<ParsedCommandNode>) context.getNodes()) {
-                    if (!first && !node.getNode().canUse(asPlayer)) {
-                        return Answer.NO;
-                    }
-                    first = false;
-                }
+                nodes.addAll((List<ParsedCommandNode<?>>) context.getNodes());
             }
-            return first ? Answer.AS_PLAYER : Answer.YES; // nothing was read, so nothing was checked
+            return nodes;
         } catch (ReflectiveOperationException | RuntimeException e) {
             JavaPlugin.getPlugin(ConnectorPlugin.class).getSLF4JLogger().warn("Could not check {}", words[0], e);
-            return Answer.AS_PLAYER;
+            return null;
         }
     }
 
@@ -199,7 +293,7 @@ final class Permissions {
             return line;
         }
         // "run" only starts another command after these, anywhere else it is just text
-        boolean chains = line.split("\s+", 2)[0].toLowerCase(Locale.ROOT).matches("(minecraft:)?(execute|return)");
+        boolean chains = line.split("\\s+", 2)[0].toLowerCase(Locale.ROOT).matches("(minecraft:)?(execute|return)");
         String[] parts = chains ? RUN.split(line) : new String[]{line};
         boolean changed = false;
         for (int i = 0; i < parts.length; i++) {
@@ -258,12 +352,19 @@ final class Permissions {
      * them; otherwise returns AS_PLAYER so the plugin command runs as the player and checks itself.
      */
     private static Answer fits(Player player, Plugin plugin, Command command, String[] words) {
-        String prefix = plugin.getName().toLowerCase(Locale.ROOT) + ".";
-        Set<String> names = new HashSet<>();
-        names.add(command.getName().toLowerCase(Locale.ROOT));
-        command.getAliases().forEach(alias -> names.add(alias.toLowerCase(Locale.ROOT)));
-        List<String> args = Arrays.stream(words).skip(1).map(word -> word.toLowerCase(Locale.ROOT)).toList();
+        Set<String> fitting = fitting(known(player, plugin), plugin, command, words);
+        if (fitting.isEmpty()) {
+            return Answer.AS_PLAYER;
+        }
+        if (fitting.stream().noneMatch(node -> hasNode(player, node))) {
+            return Answer.NO;
+        }
+        return Answer.AS_PLAYER;
+    }
 
+    /** Every permission of the plugin that is known: registered, in its plugin.yml, or given to the player. */
+    private static Set<String> known(Player player, Plugin plugin) {
+        String prefix = plugin.getName().toLowerCase(Locale.ROOT) + ".";
         Set<String> known = new HashSet<>();
         for (Permission permission : plugin.getPluginMeta().getPermissions()) {
             collect(permission.getName(), prefix, known, 0);
@@ -274,9 +375,18 @@ final class Permissions {
         for (PermissionAttachmentInfo info : player.getEffectivePermissions()) {
             collect(info.getPermission(), prefix, known, 0);
         }
+        return known;
+    }
 
-        boolean anyFits = false;
-        boolean hasOne = false;
+    /** The known permissions of the plugin that fit the command. */
+    private static Set<String> fitting(Set<String> known, Plugin plugin, Command command, String[] words) {
+        String prefix = plugin.getName().toLowerCase(Locale.ROOT) + ".";
+        Set<String> names = new HashSet<>();
+        names.add(command.getName().toLowerCase(Locale.ROOT));
+        command.getAliases().forEach(alias -> names.add(alias.toLowerCase(Locale.ROOT)));
+        List<String> args = Arrays.stream(words).skip(1).map(word -> word.toLowerCase(Locale.ROOT)).toList();
+
+        Set<String> fitting = new HashSet<>();
         for (String node : known) {
             if (node.endsWith("*")) {
                 continue;
@@ -289,17 +399,10 @@ final class Permissions {
             boolean fits = about ? inOrder(path, 1, args)
                     : !args.isEmpty() && path[0].equals(args.getFirst()) && inOrder(path, 0, args);
             if (fits) {
-                anyFits = true;
-                hasOne |= hasNode(player, node);
+                fitting.add(node);
             }
         }
-        if (!anyFits) {
-            return Answer.AS_PLAYER;
-        }
-        if (!hasOne) {
-            return Answer.NO;
-        }
-        return Answer.AS_PLAYER;
+        return fitting;
     }
 
     /** Adds a permission and everything below it. */

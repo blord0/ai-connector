@@ -217,6 +217,13 @@ final class ConnectorServer {
             fail(exchange, client, 403, "you were turned off in the server console");
             return;
         }
+        // a normal player cannot read the server's files or keep chunks loaded
+        if (credentials.tokens().restricted(client) && (route.equals("POST /v1/load") || route.equals("GET /v1/region")
+                || route.startsWith("GET /v1/file") || route.equals("PUT /v1/file"))) {
+            fail(exchange, client, 403, "a restricted agent can't do that, the server owner can change it with: aiconnector edit "
+                    + client + " mode elevated");
+            return;
+        }
         switch (route) {
             case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange, client)));
             case "POST /v1/command" -> command(exchange, client);
@@ -330,7 +337,7 @@ final class ConnectorServer {
         }
         int x0 = number(json, "x0"), z0 = number(json, "z0"), x1 = number(json, "x1"), z1 = number(json, "z1");
         NamespacedKey key = NamespacedKey.fromString(json.has("world") ? text(json, "world") : "minecraft:overworld");
-        String id = plugin.sync(still(exchange, client), () -> {
+        String id = plugin.sync(elevated(exchange, client), () -> {
             World world = key == null ? null : Bukkit.getWorld(key);
             if (world == null) {
                 throw new IllegalArgumentException("no such world");
@@ -468,6 +475,7 @@ final class ConnectorServer {
             error(exchange, 422, "that player is not online or may not run this command");
         } else {
             boolean asPlayer = outputs.getFirst().equals(ConnectorPlugin.RAN_AS_PLAYER)
+                    || outputs.getFirst().equals(ConnectorPlugin.ASKED_PLAYER)
                     || outputs.getFirst().equals(ConnectorPlugin.FAILED_AS_PLAYER);
             reply(exchange, 200, Map.of("output", outputs.getFirst(), "asPlayer", asPlayer && forPlayer != null));
         }
@@ -533,6 +541,12 @@ final class ConnectorServer {
         };
     }
 
+    /** Like {@link #still}, and the token was not made restricted meanwhile: for files, regions and loading. */
+    private BooleanSupplier elevated(HttpExchange exchange, String client) {
+        BooleanSupplier still = still(exchange, client);
+        return () -> still.getAsBoolean() && !credentials.tokens().restricted(client);
+    }
+
     private static String clean(String command) {
         String line = command.strip();
         // control characters could forge lines in the server log
@@ -581,7 +595,7 @@ final class ConnectorServer {
         String world = query.getOrDefault("world", "minecraft:overworld");
         int x = Integer.parseInt(query.get("x")), z = Integer.parseInt(query.get("z"));
         boolean big = "1".equals(query.get("big"));
-        BooleanSupplier still = still(exchange, client);
+        BooleanSupplier still = elevated(exchange, client);
         Path file = plugin.sync(still, () -> plugin.regionFile(world, kind, x, z, big));
         if (file == null) {
             error(exchange, 404, "no such region");
@@ -668,7 +682,7 @@ final class ConnectorServer {
             refuseFile(exchange, client, path, 403, "region downloads are turned off");
             return;
         }
-        BooleanSupplier still = still(exchange, client);
+        BooleanSupplier still = elevated(exchange, client);
         downloads.acquire(); // the whole file is kept in memory
         try {
             if (!still.getAsBoolean()) {
@@ -747,7 +761,7 @@ final class ConnectorServer {
                 return;
             }
         }
-        BooleanSupplier still = still(exchange, client);
+        BooleanSupplier still = elevated(exchange, client);
         uploads.acquire();
         try {
             if (!still.getAsBoolean()) {

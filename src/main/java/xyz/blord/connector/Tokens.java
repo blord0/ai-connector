@@ -7,6 +7,7 @@ import net.kyori.adventure.text.format.TextColor;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
 import com.google.gson.reflect.TypeToken;
 
 import java.io.IOException;
@@ -36,6 +37,10 @@ final class Tokens {
     private static final int ID_LENGTH = 32;
     private static final String PREFIX = "Bearer ";
     private static final String DEFAULT_COLOR = "aqua";
+    /** Can only do what a normal player could: no files, no chunk loading, commands only as a player who asked. */
+    static final String RESTRICTED = "restricted";
+    /** Everything the connector allows: console commands, files, chunk loading. */
+    static final String ELEVATED = "elevated";
     /** Colors that tokens with these names (in lower case) start with. */
     private static final Map<String, String> DEFAULT_COLORS = Map.of(
             "chat", "#10a37f-#5ce1b8",
@@ -43,10 +48,18 @@ final class Tokens {
             "gemini", "#4285f4-#9b72cb"
     );
 
-    /** Phrase is what players say to talk to the one with this token. Color is that of its name in chat. */
-    private record Entry(String hash, String phrase, String color) {
+    /**
+     * Phrase is what players say to talk to the one with this token. Color is that of its name in chat.
+     * Mode is restricted or elevated.
+     */
+    private record Entry(String hash, String phrase, String color, String mode) {
         Entry {
             color = color == null ? DEFAULT_COLOR : color; // files from before there were colors
+            mode = mode == null ? RESTRICTED : mode; // tokens from before there were modes
+        }
+
+        Entry with(String newPhrase, String newColor, String newMode) {
+            return new Entry(hash, newPhrase, newColor, newMode);
         }
     }
 
@@ -65,8 +78,12 @@ final class Tokens {
             String text = Files.readString(file);
             Map<String, Entry> saved = parseAndValidate(text);
             publish(saved);
-            if (!saved.isEmpty() && !text.contains("\"color\"")) {
-                writeFile(saved); // so the color can be seen in the file
+            if (missingFields(text)) {
+                try {
+                    writeFile(saved); // so the color and mode can be seen in the file
+                } catch (IOException e) {
+                    // they are loaded right, the next change saves them
+                }
             }
         }
     }
@@ -78,12 +95,13 @@ final class Tokens {
      */
     synchronized Set<String> reload(Consumer<Map<String, String>> beforeSwitch) throws IOException {
         if (unsaved) {
-            throw new IOException("a removed token could not be saved, change another token first to save it");
+            throw new IOException("a removed or restricted token could not be saved, change another token first to save it");
         }
         if (!Files.exists(file) && !hashes.isEmpty()) {
             throw new IOException(file + " is missing");
         }
-        Map<String, Entry> loaded = Files.exists(file) ? parseAndValidate(Files.readString(file)) : Map.of();
+        String text = Files.exists(file) ? Files.readString(file) : null;
+        Map<String, Entry> loaded = text != null ? parseAndValidate(text) : Map.of();
         Set<String> removed = new HashSet<>();
         for (Map.Entry<String, Entry> previous : hashes.entrySet()) {
             Entry next = loaded.get(previous.getKey());
@@ -99,7 +117,24 @@ final class Tokens {
         }));
         beforeSwitch.accept(renamed);
         publish(loaded);
+        try {
+            if (text != null && missingFields(text)) {
+                writeFile(loaded); // so the color and mode can be seen in the file
+            }
+        } catch (IOException e) {
+            // they are loaded right, the next change saves them
+        }
         return removed;
+    }
+
+    /** Whether a token in the file has no color or mode yet. Only call it on text that was read without errors. */
+    private static boolean missingFields(String text) {
+        return JsonParser.parseString(text).getAsJsonObject().asMap().values().stream()
+                .anyMatch(entry -> !entry.getAsJsonObject().has("color") || !entry.getAsJsonObject().has("mode"));
+    }
+
+    Set<String> names() {
+        return hashes.keySet();
     }
 
     private Map<String, Entry> parseAndValidate(String text) throws IOException {
@@ -117,7 +152,7 @@ final class Tokens {
         for (Map.Entry<String, Entry> entry : saved.entrySet()) {
             if (!validName(entry.getKey()) || entry.getValue() == null || entry.getValue().hash() == null
                     || !entry.getValue().hash().matches("[0-9a-f]{64}") || !validStoredPhrase(entry.getValue().phrase())
-                    || !validNameColor(entry.getValue().color())) {
+                    || !validNameColor(entry.getValue().color()) || !validMode(entry.getValue().mode())) {
                 throw new IOException(file + " was changed by something else");
             }
             if (!seenNames.add(entry.getKey().toLowerCase(Locale.ROOT))) {
@@ -169,7 +204,7 @@ final class Tokens {
             throw new IllegalStateException("A color is a name like gold or dark_red, #rrggbb, or #rrggbb-#rrggbb for a gradient");
         }
         Map<String, Entry> changed = new TreeMap<>(hashes);
-        changed.put(name, new Entry(entry.hash(), entry.phrase(), color));
+        changed.put(name, entry.with(entry.phrase(), color, entry.mode()));
         save(changed);
         return true;
     }
@@ -193,7 +228,7 @@ final class Tokens {
         checkPhrase(name, phrase);
         Map<String, Entry> changed = new TreeMap<>(hashes);
         changed.remove(name);
-        changed.put(newName, new Entry(entry.hash(), phrase, entry.color()));
+        changed.put(newName, entry.with(phrase, entry.color(), entry.mode()));
         writeFile(changed);
         beforeSwitch.run();
         publish(changed);
@@ -268,9 +303,42 @@ final class Tokens {
         }
         checkPhrase(name, phrase);
         Map<String, Entry> changed = new TreeMap<>(hashes);
-        changed.put(name, new Entry(changed.get(name).hash(), phrase, changed.get(name).color()));
+        changed.put(name, changed.get(name).with(phrase, changed.get(name).color(), changed.get(name).mode()));
         save(changed);
         return true;
+    }
+
+    static boolean validMode(String mode) {
+        return mode.equals(RESTRICTED) || mode.equals(ELEVATED);
+    }
+
+    /** Changes the mode right away, the next request already gets it. */
+    synchronized boolean setMode(String name, String mode) throws IOException {
+        Entry entry = hashes.get(name);
+        if (entry == null) {
+            return false;
+        }
+        if (!validMode(mode)) {
+            throw new IllegalStateException("The mode is restricted or elevated");
+        }
+        Map<String, Entry> changed = new TreeMap<>(hashes);
+        changed.put(name, entry.with(entry.phrase(), entry.color(), mode));
+        if (mode.equals(RESTRICTED)) {
+            publish(changed); // first, so it is restricted even if saving fails
+            unsaved = true;
+        }
+        save(changed);
+        return true;
+    }
+
+    /** The mode of a token. Restricted if the token is gone, so nothing gets more than it should. */
+    String mode(String name) {
+        Entry entry = hashes.get(name);
+        return entry == null ? RESTRICTED : entry.mode();
+    }
+
+    boolean restricted(String name) {
+        return mode(name).equals(RESTRICTED);
     }
 
     /** The phrase of a token, or its name if the token is gone. */
@@ -290,7 +358,7 @@ final class Tokens {
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         Map<String, Entry> changed = new TreeMap<>(hashes);
         changed.put(name, new Entry(hash(token), phrase,
-                DEFAULT_COLORS.getOrDefault(name.toLowerCase(Locale.ROOT), DEFAULT_COLOR)));
+                DEFAULT_COLORS.getOrDefault(name.toLowerCase(Locale.ROOT), DEFAULT_COLOR), RESTRICTED));
         save(changed);
         return token;
     }
@@ -316,6 +384,12 @@ final class Tokens {
         return describe(hashes);
     }
 
+    /** The whole hash, to tell a token from a new one with the same name. Null if there is none. Never show it. */
+    String hashOf(String name) {
+        Entry entry = hashes.get(name);
+        return entry == null ? null : entry.hash();
+    }
+
     /** The start of the hash, which is safe to show. */
     String id(String name) {
         return hashes.get(name).hash().substring(0, ID_LENGTH);
@@ -323,7 +397,7 @@ final class Tokens {
 
     private static List<String> describe(Map<String, Entry> tokens) {
         return new TreeMap<>(tokens).entrySet().stream()
-                .map(e -> e.getKey() + " (\"" + e.getValue().phrase() + "\", " + e.getValue().color() + ") [" + e.getValue().hash().substring(0, ID_LENGTH) + "]").toList();
+                .map(e -> e.getKey() + " (\"" + e.getValue().phrase() + "\", " + e.getValue().color() + ", " + e.getValue().mode() + ") [" + e.getValue().hash().substring(0, ID_LENGTH) + "]").toList();
     }
 
     /** Whose token this is, or null if it is wrong. */

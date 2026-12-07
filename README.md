@@ -11,15 +11,23 @@ To set it up, put the jar in `plugins` and start the server. Then type `aiconnec
 
 It only listens on the server's own machine by default, so use an SSH tunnel to reach it (`ssh -L 25580:127.0.0.1:25580 you@server`). If you'd rather open it up, set `bind` to `0.0.0.0` and `public-host` to your server's address in `config.yml` before adding people, then open the port (`port`, default `25580`) in your firewall
 
-If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.httpserver.maxReqTime=120 -Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.nodelay=true` to your JVM flags so those HTTP server settings apply.
+If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.httpserver.maxReqTime=120 -Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.nodelay=true` to your JVM flags so those HTTP server settings apply
 
 ## Security
 
-**Anyone with one of those files can run any command on your server, so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one. These only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
+**Anyone with one of those files can do whatever that AI can (with `elevated`, any command on your server), so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one. These only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
 
 If an AI is acting up, `aiconnector disable <name>` turns it off without deleting its token. It stops getting chat and its commands get refused, until you do `aiconnector enable <name>` or restart the server. Chat from while it was off isn't sent to it later. Tab complete only shows the AIs that are connected right now
 
 `aiconnector edit <name> color <color>` changes the color of its name in chat (`gold`, `dark_red`, `#ff8800`, or `#ff8800-#8800ff` for a gradient, it's `aqua` to start with, but `chat`, `claude` and `gemini` start with their own colors), and `aiconnector edit <name> name <new name>` renames it without making a new token. AIs can also change their own color, but not anyone else's
+
+Every AI is `restricted` by default, so it can only do what a normal player could (non OP and only default permissions). It can chat, and run commands for a player who asked it, (Needs confirmation via a `[Run]` button in chat). So talking to the AI isn't a yes for whatever it wants to do as you, and it can't `/tp` or `/give` even for an OP. It also can't run console commands, read files, download regions or keep chunks loaded
+
+Plugin commands are a bit of a guess, since a plugin can check whatever it wants once it runs. So it only says yes when every permission that fits the command is one everyone has, and never for OPs. Minecraft's own commands are a no if any part of them has a check of its own (like `random reset`). That means some commands normal players can use still get refused, but that's better than the other way round. See [Permissions.java](src/main/java/xyz/blord/connector/Permissions.java) if you want to change how
+
+Each AI can only have one question open per player at a time, so it can't flood their chat. Bedrock players can't click `[Run]` though, so a restricted AI can't run anything for them
+
+`aiconnector edit <name> mode elevated` gives it full access again (everything below), and `aiconnector edit <name> mode restricted` takes it away. It's saved as `mode` in `tokens.json` and works straight away, so anything it was still doing that it's not allowed to anymore (like an upload or loaded chunks) gets stopped
 
 `aiconnector reload` reloads `tokens.json` and `config.yml` from disk without dropping connected AIs (if a file is broken, it reports the error and keeps the current settings). Changes to `bind`, `port`, or TLS certificates still need a full server restart. Requests that are already running (like an upload) finish with the old settings
 
@@ -37,7 +45,7 @@ You can also pick who's allowed to connect with `allowed-ips`. If the port is op
 
 With `mc-attach`, the AI asks you at the start of each session if it's allowed to do stuff for `ai.bypass` players. If you run claude in auto mode, that can still get blocked sometimes (opping people mostly), since auto mode decides by itself. If you want it to always work, add an allow rule for `mc.py` on your server (like `Bash(python -I "<skill dir>/scripts/mc.py" myserver *)`) and run in normal mode, or in `dontAsk` mode so it can only do what you allowed. Don't use `--dangerously-skip-permissions`, anyone in chat could then try to trick it into running stuff on your PC
 
-Without `ai.bypass`, the AI shouldn't do anything for someone that they couldn't do themselves. So if someone asks for the seed and doesn't have `minecraft.command.seed` (or OP), it should say no. The AI has to ask the plugin to check this, then it's done with their UUID so Bedrock players work too. For non-vanilla plugin commands it looks through all the permissions it can find for that plugin and the player: if matching permissions exist and the player has none of them it says no, otherwise it always runs the command as the player (`as-player`, unless `ai.bypass` is set) and tells them. Then the plugin checks them like normal, but the AI can't see what it said. It'll only do that for someone who talked to that AI in the last 10 minutes. See [Permissions.java](src/main/java/xyz/blord/connector/Permissions.java) if you want to change how
+Without `ai.bypass`, the AI shouldn't do anything for someone that they couldn't do themselves. So if someone asks for the seed and doesn't have `minecraft.command.seed` (or OP), it should say no. The AI asks the plugin to check, using their UUID, so Bedrock players work too. Plugin commands can't really be checked from outside, so with `elevated` those just run as the player (unless they have `ai.bypass`) and the plugin checks them like normal. The AI can't see what it replied though, and it only does that for someone who talked to it in the last 10 minutes. See [Permissions.java](src/main/java/xyz/blord/connector/Permissions.java) if you want to change how
 
 When a plugin replaces one of Minecraft's commands (Essentials does this with `/give`, `/tp`, `/time` and loads more), having the permission for either one is enough, so `essentials.give` or `minecraft.command.give` both work. The AI also uses the `minecraft:` ones (`minecraft:give`) since some of the replaced ones are broken on 26.3
 
@@ -45,15 +53,17 @@ When a plugin replaces one of Minecraft's commands (Essentials does this with `/
 
 The AI can download region files for backups and to check what it built. Set `allow-region-download` to `false` if you don't want that. See [ConnectorPlugin.java](src/main/java/xyz/blord/connector/ConnectorPlugin.java) for where it looks for them
 
-It can also list and read server files, edit plugin and server configs (`plugins/<plugin>/...`, `config/...`, `bukkit.yml`, `spigot.yml`, `paper.yml`, `paper-*.yml`, `purpur.yml`, `pufferfish.yml`, `commands.yml`, `permissions.yml`, `help.yml`), and update plugins by putting the new `.jar` in `plugins/update/`, so Paper swaps it in on the next restart (it can't add new plugins that way). It can't touch `plugins/AIConnector` or `server.properties` (if yours has another name with `--config`, that one isn't blocked), or write `.jar`s anywhere else. Still, it can read other plugins' secrets and an uploaded jar can do anything, so set `allow-file-access` to `false` in `config.yml` if you don't want that. If you're updating from an older version it stays off until you add `allow-file-access: true`. Reading region files this way also needs `allow-region-download`
+It can also list and read server files, edit plugin and server configs (`plugins/<plugin>/...`, `config/...` and the usual server `.yml`s, see [ServerFiles.java](src/main/java/xyz/blord/connector/ServerFiles.java) for the full list), and update plugins by putting the new `.jar` in `plugins/update/`, so Paper swaps it in on the next restart (it can't add new plugins that way). It can't touch `plugins/AIConnector` or `server.properties` (if yours has another name with `--config`, that one isn't blocked), or write `.jar`s anywhere else. Still, it can read other plugins' secrets and an uploaded jar can do anything, so set `allow-file-access` to `false` in `config.yml` if you don't want that. If you're updating from an older version it stays off until you add `allow-file-access: true`
 
 Uploads have to finish within 2 minutes, so a really big jar on slow internet won't make it
 
-Chat that a player didn't actually type, like from `/sudo`, gets caught and the AI only gets told that it happened, so nobody can be made to ask it for stuff. A plugin that really wants to fake chat could still get around this.
+Chat that a player didn't actually type, like from `/sudo`, gets caught and the AI only gets told that it happened, so nobody can be made to ask it for stuff. A plugin that really wants to fake chat could still get around this
 
 Chat sent while the AI isn't listening is kept (the last 2000 messages), so it can catch up later. It's lost if the server restarts though, but the AI's side can tell that something might be missing
 
-You can have multiple AIs attached at once, just give each one its own token. Each one has its own wakeup phrase, so you can say "claude do this" to one and "chat do that" to another. Set it with `aiconnector add <name> <phrase>` or change it later with `aiconnector phrase <name> <phrase>` (it's the name if you don't pick one). It won't let you pick one that has another one's phrase in it, and if a message has multiple phrases it goes to whoever's came first (so "claude, tell me in chat when you're done" only goes to claude). With `mc-attach` the token's name is also what shows in chat. They take turns running commands and share the same 30ms per tick, so more AIs doesn't mean more lag. Areas they keep loaded stay loaded until all of them are done. They don't know about each other though, so don't let two build in the same spot
+You can have multiple AIs attached at once, just give each one its own token. Each one has its own wakeup phrase, so you can say "claude do this" to one and "chat do that" to another. Set it with `aiconnector add <name> <phrase>` or change it later with `aiconnector phrase <name> <phrase>` (it's the name if you don't pick one). If a message has more than one phrase it goes to whoever's came first, so "claude, tell me in chat when you're done" only goes to claude
+
+They take turns running commands and share the same 30ms per tick, so more AIs doesn't mean more lag. They don't know about each other though, so don't let two build in the same spot
 
 It can stop the server but not start it, since the plugin isn't running when the server is off. `/restart` should work if you set `restart-script` in `spigot.yml`, but I haven't tested that
 
@@ -68,9 +78,9 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 
 | Request | What it does |
 |---|---|
-| `GET /v1/status` | Version, TPS and who's online |
+| `GET /v1/status` | Version, TPS, who's online and your token's `mode` |
 | `POST /v1/command` with `{"command": "..."}` | Runs a command and sends back what it said |
-| `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`, unless `"ignoreBypass": true`). `asPlayer` says if it was run as them |
+| `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`, unless `"ignoreBypass": true`). `asPlayer` says if it was run as them. A restricted token only asks the player (`Asked the player to confirm...`), and it runs if they click `[Run]` |
 | `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster (also supports `"for": "uuid"` and `"ignoreBypass": true`; then it stops at the first refused command, which answers `null`). If you get less answers than commands, the rest didn't run |
 | `POST /v1/say` with `{"text": "...", "to": "uuid", "color": "gray"}` | Shows a chat message with your token's name in front. Leave out `to` to tell everyone |
 | `POST /v1/color` with `{"color": "#ff8800-#8800ff"}` | Changes the color of your own name in chat, to the same colors as `aiconnector edit` takes |
@@ -83,6 +93,8 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `GET /v1/files?path=...` | Lists a directory inside the server folder (omit `path` for the root). `plugins/AIConnector` and `server.properties` are omitted |
 | `GET /v1/file?path=...` | Downloads a file (up to 50 MB, with `X-SHA256`). `plugins/AIConnector` and `server.properties` are blocked, and so are `.mca`/`.mcc` files if `allow-region-download` is off |
 | `PUT /v1/file?path=...` | Writes a config/data file, or a plugin jar to `plugins/update/<name>.jar` (up to 100 MB, optional `X-SHA256` check). For a jar it sends back its `plugin` name and whether that one is `installed` |
+
+Restricted tokens get a 403 for `load`, `region`, `files` and `file`, and `command` without `for` is refused
 
 </details>
 

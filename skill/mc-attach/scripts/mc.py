@@ -862,7 +862,7 @@ class RemoteServer(Server):
             if x is None:
                 return None
             text = re.sub('\u00a7.', '', x)
-            return 'AS PLAYER: ' + text if text.startswith('Ran as the player,') else text
+            return 'AS PLAYER: ' + text if text.startswith(('Ran as the player,', 'Asked the player to confirm')) else text
         extra = {'for': player}
         if ignore_bypass:
             extra['ignoreBypass'] = True
@@ -1838,6 +1838,8 @@ def main():
                 except OSError as e:
                     raise SystemExit(f'saved, but the server could not be reached: {e}') from None
                 print(f'you are "{s["you"]}", and players wake you up with "{s["phrase"]}"')
+                print('mode:', s.get('mode', 'elevated') + (' (restricted: only commands a normal player could run, for a player who asked)'
+                      if s.get('mode') == 'restricted' else ''))
                 print('connected:', s['version'], '| online-mode:', s['onlineMode'], '| players:', len(s['players']))
                 if not s['onlineMode']:
                     print('WARNING: online-mode is off, anyone can join under any name, so owner names and permissions can be faked')
