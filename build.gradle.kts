@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "xyz.blord"
-version = "0.1.0"
+version = "0.1.1"
 
 repositories {
     maven("https://repo.papermc.io/repository/maven-public/")

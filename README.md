@@ -15,7 +15,7 @@ If another plugin also uses `jdk.httpserver` and loads first, add `-Dsun.net.htt
 
 ## Security
 
-**Anyone with one of those files can do whatever that AI can (with `elevated`, any command on your server), so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one. These only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
+**Anyone with one of those files can do whatever that AI can (with `elevated`, any command on your server), so treat it like a password.** Give everyone their own, so if one leaks you can just do `aiconnector remove <name>` and the rest keep working. `aiconnector list` shows who has one (players with `ai.list`, RCON, and elevated AIs can run `/aiconnector list` too). All other `aiconnector` commands only work if you type them in the actual console, so players, RCON, other plugins and people who are connected can't make more. Tokens are only saved as hashes, but the `.json` has the real one, so don't leave it on the server
 
 If an AI is acting up, `aiconnector disable <name>` turns it off without deleting its token. It stops getting chat and its commands get refused, until you do `aiconnector enable <name>` or restart the server. Chat from while it was off isn't sent to it later. Tab complete only shows the AIs that are connected right now
 
@@ -41,7 +41,9 @@ You can also pick who's allowed to connect with `allowed-ips`. If the port is op
 
 `ai.talk` is for who can talk to the AI, anyone without it gets ignored. Everyone has it by default, unless you have a permission manager (LuckPerms, etc), then you have to give it out yourself
 
-`ai.bypass` lets people ask for anything without their permissions being checked, including restarting the server or changing its plugins. The AI should still say no to stupid stuff, like a billion tnt minecarts, but that's up to the AI. With `mc-attach`, if it was started in a plugin's folder they can also ask for changes to that plugin. OPs have both (`ai.*`) unless you set one to `false` for them, a permission has `default: false`, or LuckPerms has `enable-ops: false`, so be careful who you OP
+`ai.bypass` lets people ask for anything without their permissions being checked, including restarting the server or changing its plugins. The AI should still say no to stupid stuff, like a billion tnt minecarts, but that's up to the AI. With `mc-attach`, if it was started in a plugin's folder they can also ask for changes to that plugin.
+
+`ai.list` lets players run `/aiconnector list` to see the configured AIs, their wakeup phrases, modes, and active status. OPs have all of these (`ai.*`) unless you set one to `false` for them, a permission has `default: false`, or LuckPerms has `enable-ops: false`, so be careful who you OP
 
 With `mc-attach`, the AI asks you at the start of each session if it's allowed to do stuff for `ai.bypass` players. If you run claude in auto mode, that can still get blocked sometimes (opping people mostly), since auto mode decides by itself. If you want it to always work, add an allow rule for `mc.py` on your server (like `Bash(python -I "<skill dir>/scripts/mc.py" myserver *)`) and run in normal mode, or in `dontAsk` mode so it can only do what you allowed. Don't use `--dangerously-skip-permissions`, anyone in chat could then try to trick it into running stuff on your PC
 

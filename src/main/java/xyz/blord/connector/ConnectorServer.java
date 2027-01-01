@@ -58,6 +58,7 @@ final class ConnectorServer {
     private static final int MAX_FAILURES = 10;
     private static final long BLOCK_MILLIS = 5 * 60_000;
     private static final long MAX_WAIT_SECONDS = 25;
+    private static final long CONNECTED_MILLIS = 60_000;
     private static final Set<String> KINDS = Set.of("region", "entities", "poi");
 
     private static final int MAX_BATCH = 2000;
@@ -481,11 +482,27 @@ final class ConnectorServer {
         }
     }
 
-    /** Agents that asked for something in the last minute. Their listeners ask every 25 seconds. */
+    /** Agents that have an open request or asked for something in the last minute. */
     List<String> connected() {
-        long since = System.currentTimeMillis() - 60_000;
-        return seen.entrySet().stream().filter(e -> e.getValue() >= since && credentials.tokens().exists(e.getKey()))
-                .map(Map.Entry::getKey).sorted().toList();
+        long since = System.currentTimeMillis() - CONNECTED_MILLIS;
+        return credentials.tokens().names().stream()
+                .filter(name -> isConnected(name, since))
+                .sorted().toList();
+    }
+
+    /** Whether an agent is currently connected and not turned off. */
+    boolean isActive(String client) {
+        return credentials.tokens().exists(client) && !disabled.contains(client)
+                && isConnected(client, System.currentTimeMillis() - CONNECTED_MILLIS);
+    }
+
+    private boolean isConnected(String client, long since) {
+        Semaphore requests = open.get(client);
+        if (requests != null && requests.availablePermits() < MAX_REQUESTS) {
+            return true;
+        }
+        Long last = seen.get(client);
+        return last != null && last >= since;
     }
 
     boolean isDisabled(String client) {

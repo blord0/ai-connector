@@ -7,7 +7,8 @@ description: Lets a remote client run commands and read chat over an encrypted p
 softdepend: [LuckPerms, PermissionsEx, GroupManager, UltraPermissions, bPermissions, PowerRanks, zPermissions]
 commands:
   aiconnector:
-    description: Manages who can connect (console only)
+    description: Manages who can connect (console only, except list)
+    permission: ai.list
     usage: 'aiconnector <add <name> [phrase] | edit <name> <color|name|mode> <value> | phrase <name> <phrase> | remove <name> | disable <name> | enable <name> | list | reload>'
 permissions:
   ai.*:
@@ -16,9 +17,13 @@ permissions:
     children:
       ai.talk: true
       ai.bypass: true
+      ai.list: true
   ai.talk:
     description: Can talk to the AI. Everyone has it by default, unless a permission manager is installed
     default: op
   ai.bypass:
     description: Can ask the AI for anything without other permissions being checked
+    default: op
+  ai.list:
+    description: Can list configured AIs with /aiconnector list
     default: op

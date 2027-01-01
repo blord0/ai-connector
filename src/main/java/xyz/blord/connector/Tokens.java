@@ -178,10 +178,17 @@ final class Tokens {
         return color.matches("#[0-9a-fA-F]{6}-#[0-9a-fA-F]{6}") || color(color) != null;
     }
 
+    /** Summary of a token for listing. */
+    record Info(String name, String phrase, String mode, Component tag) {
+    }
+
     /** Text in the color of a token's name, aqua if the token is gone. */
     Component inNameColor(String name, String text) {
         Entry entry = hashes.get(name);
-        String color = entry == null ? DEFAULT_COLOR : entry.color();
+        return inColor(entry == null ? DEFAULT_COLOR : entry.color(), text);
+    }
+
+    private static Component inColor(String color, String text) {
         if (!color.contains("-")) {
             return Component.text(text, color(color));
         }
@@ -379,9 +386,12 @@ final class Tokens {
         return hashes.containsKey(name);
     }
 
-    /** Names with the start of each hash, to tell tokens apart. */
-    List<String> list() {
-        return describe(hashes);
+    /** Sorted summary of all configured tokens. */
+    List<Info> list() {
+        return new TreeMap<>(hashes).entrySet().stream()
+                .map(e -> new Info(e.getKey(), e.getValue().phrase(), e.getValue().mode(),
+                        inColor(e.getValue().color(), "[" + e.getKey() + "]")))
+                .toList();
     }
 
     /** The whole hash, to tell a token from a new one with the same name. Null if there is none. Never show it. */
@@ -393,11 +403,6 @@ final class Tokens {
     /** The start of the hash, which is safe to show. */
     String id(String name) {
         return hashes.get(name).hash().substring(0, ID_LENGTH);
-    }
-
-    private static List<String> describe(Map<String, Entry> tokens) {
-        return new TreeMap<>(tokens).entrySet().stream()
-                .map(e -> e.getKey() + " (\"" + e.getValue().phrase() + "\", " + e.getValue().color() + ", " + e.getValue().mode() + ") [" + e.getValue().hash().substring(0, ID_LENGTH) + "]").toList();
     }
 
     /** Whose token this is, or null if it is wrong. */

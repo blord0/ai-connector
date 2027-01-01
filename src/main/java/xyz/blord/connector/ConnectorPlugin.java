@@ -15,6 +15,7 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandException;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.command.RemoteConsoleCommandSender;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -121,7 +122,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             pruneAsked();
         }, 1200, 1200);
         getSLF4JLogger().info("Listening on {}:{}", boundHost, boundPort);
-        if (credentials.tokens().list().isEmpty()) {
+        if (credentials.tokens().names().isEmpty()) {
             getSLF4JLogger().info("Nobody can connect yet. Type in this console: aiconnector add <name>");
         }
     }
@@ -184,20 +185,39 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    /** Reached from anywhere except the typed console: players, RCON, command blocks, other plugins, connected clients. */
+    /**
+     * Reached from anywhere except the typed console: players, RCON, command blocks, other plugins, connected clients.
+     * Only players with ai.list and RCON may run list; everything else requires the typed server console.
+     */
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if ((sender instanceof Player || sender instanceof RemoteConsoleCommandSender)
+                && args.length == 1 && args[0].equalsIgnoreCase("list")) {
+            if (!sender.hasPermission(Permissions.LIST)) {
+                sender.sendMessage(Component.text("You don't have permission to use this command", NamedTextColor.RED));
+                return true;
+            }
+            sendTokenList(sender);
+            return true;
+        }
         sender.sendMessage("This only works when it is typed in the server console");
         return true;
     }
 
-    /** Only for the console. disable lists the connected agents that are on, enable the connected ones that are off. */
+    /** Players with ai.list and RCON get list; console gets everything. disable lists connected agents that are on, enable the ones that are off. */
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
-        if (!(sender instanceof ConsoleCommandSender) || args.length == 0) {
+        if (args.length == 0) {
             return List.of();
         }
         String typed = args[args.length - 1].toLowerCase(Locale.ROOT);
+        if (!(sender instanceof ConsoleCommandSender)) {
+            if ((sender instanceof Player || sender instanceof RemoteConsoleCommandSender)
+                    && args.length == 1 && sender.hasPermission(Permissions.LIST) && "list".startsWith(typed)) {
+                return List.of("list");
+            }
+            return List.of();
+        }
         List<String> options = List.of();
         if (args.length == 1) {
             options = List.of("add", "edit", "phrase", "remove", "disable", "enable", "list", "reload");
@@ -229,8 +249,13 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
             return;
         }
         event.setCancelled(true);
+        List<String> args = List.of(words).subList(1, words.length);
+        if (args.size() == 1 && args.getFirst().equalsIgnoreCase("list")) {
+            sendTokenList(event.getSender());
+            return;
+        }
         try {
-            event.getSender().sendMessage(manageTokens(List.of(words).subList(1, words.length)));
+            event.getSender().sendMessage(manageTokens(args));
         } catch (IllegalStateException e) {
             event.getSender().sendMessage(e.getMessage());
         } catch (IOException e) {
@@ -380,7 +405,7 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
                 }
             }
             events.wake();
-            tokenCount = credentials.tokens().list().size();
+            tokenCount = credentials.tokens().names().size();
         } catch (IOException | IllegalStateException e) {
             tokensError = e.getMessage();
             getSLF4JLogger().warn("Could not reload tokens.json: {}", tokensError);
@@ -409,13 +434,34 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         return "Reloaded config.yml and tokens.json (" + tokenLabel + ")." + restartNote;
     }
 
+    private List<Component> tokenListLines() {
+        List<Tokens.Info> list = credentials.tokens().list();
+        if (list.isEmpty()) {
+            return List.of(Component.text("No tokens", NamedTextColor.GRAY));
+        }
+        List<Component> lines = new ArrayList<>(list.size());
+        for (Tokens.Info info : list) {
+            boolean active = server != null && server.isActive(info.name());
+            NamedTextColor modeColor = Tokens.ELEVATED.equals(info.mode()) ? NamedTextColor.GOLD : NamedTextColor.GRAY;
+            NamedTextColor statusColor = active ? NamedTextColor.GREEN : NamedTextColor.RED;
+            lines.add(Component.empty()
+                    .append(info.tag())
+                    .append(Component.text(" \"" + info.phrase() + "\" ", NamedTextColor.WHITE))
+                    .append(Component.text(info.mode(), modeColor))
+                    .append(Component.text(" "))
+                    .append(Component.text(active ? "active" : "inactive", statusColor)));
+        }
+        return lines;
+    }
+
+    private void sendTokenList(CommandSender sender) {
+        tokenListLines().forEach(sender::sendMessage);
+    }
+
     private String manageTokens(List<String> args) throws IOException {
         Tokens tokens = credentials.tokens();
         String sub = args.isEmpty() ? "" : args.getFirst().toLowerCase(Locale.ROOT);
         String name = args.size() == 2 ? args.get(1) : null;
-        if (args.size() == 1 && sub.equals("list")) {
-            return "Tokens: " + String.join(", ", tokens.list());
-        }
         if (args.size() == 1 && sub.equals("reload")) {
             return reloadAll();
         }
@@ -683,11 +729,24 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
 
     private String runNow(String command, UUID forPlayer, boolean ignoreBypass, String client, String from,
                           List<String> output, Object replyLock) {
-        if (!credentials.tokens().restricted(client)) {
+        boolean elevated = !credentials.tokens().restricted(client);
+        if (elevated) {
             areas.used(client); // restricted agents can't keep chunks loaded
         }
         String who = forPlayer == null ? from : from + " for " + forPlayer;
         if (Permissions.isOwnCommand(command)) {
+            if (elevated && Permissions.isOwnListCommand(command)) {
+                if (forPlayer != null) {
+                    Player player = Bukkit.getPlayer(forPlayer);
+                    if (player == null || Permissions.canRun(player, command, ignoreBypass) != Permissions.Answer.YES) {
+                        getSLF4JLogger().info("{} was refused: {}", who, command);
+                        return null;
+                    }
+                }
+                getSLF4JLogger().info("{} ran: {}", who, Permissions.clean(command));
+                PlainTextComponentSerializer plain = PlainTextComponentSerializer.plainText();
+                return String.join("\n", tokenListLines().stream().map(plain::serialize).toList());
+            }
             getSLF4JLogger().warn("{} was refused: {}", who, command);
             return forPlayer == null ? "Refused: this only works when it is typed in the server console" : null;
         }

@@ -29,6 +29,7 @@ import java.util.regex.Pattern;
 final class Permissions {
     static final String TALK = "ai.talk";
     static final String BYPASS = "ai.bypass";
+    static final String LIST = "ai.list";
 
     enum Answer {
         /** They may do it, so it can run with the power of the console. */
@@ -79,6 +80,17 @@ final class Permissions {
         return false;
     }
 
+    /** Whether the whole command line is just aiconnector list (not chained with execute ... run). */
+    static boolean isOwnListCommand(String commandLine) {
+        String[] words = clean(commandLine).split("\\s+");
+        if (words.length != 2) {
+            return false;
+        }
+        String label = words[0].toLowerCase(Locale.ROOT);
+        return (label.equals("aiconnector") || label.equals("aiconnector:aiconnector"))
+                && words[1].equalsIgnoreCase("list");
+    }
+
     /** Checks a permission node using Bukkit's effective permissions (respecting OP defaults and permission plugins). */
     static boolean hasNode(Player player, String node) {
         return player.hasPermission(node);
@@ -87,6 +99,10 @@ final class Permissions {
     /** Whether a command may be run for the player. Always with ai.bypass, except for managing tokens. */
     static Answer canRun(Player player, String commandLine, boolean ignoreBypass) {
         if (isOwnCommand(commandLine)) {
+            if (isOwnListCommand(commandLine)
+                    && ((!ignoreBypass && hasNode(player, BYPASS)) || hasNode(player, LIST))) {
+                return Answer.YES;
+            }
             return Answer.NO; // only the console, whatever permissions someone has
         }
         if (!ignoreBypass && hasNode(player, BYPASS)) {
@@ -121,7 +137,7 @@ final class Permissions {
      * the console. Plugin commands only count when a permission everyone has is known to fit them.
      */
     static boolean normalCanRun(Player player, String commandLine) {
-        if (canRun(player, commandLine, true) == Answer.NO) {
+        if (isOwnCommand(commandLine) || canRun(player, commandLine, true) == Answer.NO) {
             return false;
         }
         String line = clean(commandLine);
