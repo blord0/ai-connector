@@ -90,6 +90,7 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token; optional `"world"`, default `minecraft:overworld`) and sends back its `id`. Let go after 30 minutes without commands |
 | `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
 | `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
+| `POST /v1/detach` | Marks your token inactive right away and wakes any waiting `/v1/events` poll |
 | `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones; optional `addressed=1` to wait only for events addressed to you). `forced` is chat that a command or plugin made a player say, which comes without its text. `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
 | `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
 | `GET /v1/files?path=...` | Lists a directory inside the server folder (omit `path` for the root). `plugins/AIConnector` and `server.properties` are omitted |

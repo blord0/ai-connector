@@ -48,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -92,6 +93,8 @@ final class ConnectorServer {
     private final Map<String, Semaphore> open = new ConcurrentHashMap<>();
     /** When each token last asked for something, to tell which agents are connected. */
     private final Map<String, Long> seen = new ConcurrentHashMap<>();
+    /** Incremented when a client detaches, so in-flight event polls wake up without marking it seen again. */
+    private final Map<String, AtomicLong> detachGen = new ConcurrentHashMap<>();
     /** Tokens turned off in the console until the server stops: they get nothing, but stay connected. */
     private final Set<String> disabled = ConcurrentHashMap.newKeySet();
     private final Semaphore downloads = new Semaphore(2);
@@ -153,7 +156,10 @@ final class ConnectorServer {
             if (client == null) {
                 return;
             }
-            seen.put(client, System.currentTimeMillis());
+            String requestRoute = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
+            if (!requestRoute.equals("POST /v1/detach")) {
+                seen.put(client, System.currentTimeMillis());
+            }
             Semaphore requests = open.computeIfAbsent(client, name -> new Semaphore(MAX_REQUESTS));
             if (!requests.tryAcquire()) {
                 fail(exchange, client, 503, "too many requests at once");
@@ -214,7 +220,7 @@ final class ConnectorServer {
     private void route(HttpExchange exchange, String client) throws Exception {
         String route = exchange.getRequestMethod() + " " + exchange.getRequestURI().getPath();
         // events still answer (with nothing), so its listener keeps running and it shows up for enable
-        if (disabled.contains(client) && !route.equals("GET /v1/events")) {
+        if (disabled.contains(client) && !route.equals("GET /v1/events") && !route.equals("POST /v1/detach")) {
             fail(exchange, client, 403, "you were turned off in the server console");
             return;
         }
@@ -234,6 +240,7 @@ final class ConnectorServer {
             case "POST /v1/load" -> load(exchange, client);
             case "POST /v1/loaded" -> loaded(exchange, client);
             case "POST /v1/unload" -> unload(exchange, client);
+            case "POST /v1/detach" -> detach(exchange, client);
             case "GET /v1/events" -> events(exchange, client);
             case "GET /v1/region" -> region(exchange, client);
             case "GET /v1/files" -> listFiles(exchange, client);
@@ -497,12 +504,44 @@ final class ConnectorServer {
     }
 
     private boolean isConnected(String client, long since) {
-        Semaphore requests = open.get(client);
-        if (requests != null && requests.availablePermits() < MAX_REQUESTS) {
+        Long last = seen.get(client);
+        if (last == null) {
+            return false;
+        }
+        if (last >= since) {
             return true;
         }
-        Long last = seen.get(client);
-        return last != null && last >= since;
+        Semaphore requests = open.get(client);
+        return requests != null && requests.availablePermits() < MAX_REQUESTS;
+    }
+
+    private long detachGeneration(String client) {
+        AtomicLong counter = detachGen.get(client);
+        return counter == null ? 0 : counter.get();
+    }
+
+    private void markSeen(String client, long expectedGen) {
+        detachGen.compute(client, (name, counter) -> {
+            long current = counter == null ? 0 : counter.get();
+            if (current == expectedGen) {
+                seen.put(name, System.currentTimeMillis());
+            }
+            return counter;
+        });
+    }
+
+    private void detach(HttpExchange exchange, String client) throws IOException {
+        detachGen.compute(client, (name, counter) -> {
+            seen.remove(name);
+            if (counter == null) {
+                return new AtomicLong(1);
+            }
+            counter.incrementAndGet();
+            return counter;
+        });
+        events.wake();
+        plugin.getSLF4JLogger().info("{} ({}) detached", client, address(exchange));
+        reply(exchange, 200, Map.of("detached", true));
     }
 
     boolean isDisabled(String client) {
@@ -531,6 +570,7 @@ final class ConnectorServer {
         events.forget(client);
         disabled.remove(client);
         seen.remove(client);
+        detachGen.remove(client);
         open.remove(client);
     }
 
@@ -583,16 +623,17 @@ final class ConnectorServer {
         byte[] tokenHash = bearerHash(exchange);
         boolean addressedOnly = "1".equals(query.get("addressed"));
         boolean wasOff = disabled.contains(client);
+        long gen = detachGeneration(client);
         EventLog.Batch batch = events.after(after, wait * 1000, addressedOnly ? client : null, () -> {
             String cur = credentials.tokens().ownerByHash(tokenHash);
-            return cur == null || !cur.equals(client) || disabled.contains(cur) != wasOff;
+            return cur == null || !cur.equals(client) || disabled.contains(cur) != wasOff
+                    || detachGeneration(client) != gen;
         });
         String current = credentials.tokens().ownerByHash(tokenHash);
         if (current == null) {
             error(exchange, 401, "the token was removed");
             return;
         }
-        seen.put(current, System.currentTimeMillis());
         // what is said while turned off is skipped for good, also if the agent was not listening then
         boolean off = disabled.contains(current);
         reply(exchange, 200, Map.of("session", events.session, "last", batch.last(),
@@ -600,6 +641,9 @@ final class ConnectorServer {
                 "now", System.currentTimeMillis(), "disabled", off,
                 "onlineMode", Bukkit.getOnlineMode(), "phrase", credentials.tokens().phrase(current),
                 "you", current, "stopping", events.closed())); // also told to those turned off
+        if (current.equals(client)) {
+            markSeen(current, gen);
+        }
     }
 
     private void region(HttpExchange exchange, String client) throws Exception {

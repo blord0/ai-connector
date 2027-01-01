@@ -5,6 +5,7 @@ Usage: python -I mc.py <name> <command> [args]      (python3 on Linux/macOS)
        [--token-file PATH --channel ID]
   init --connection connection.json [--host ADDRESS]      remote server; its wake-up phrase is set in the server console
   attach [--from-now]         tells everyone in chat who is attached and what to say
+  detach [--quiet]            tells everyone in chat you detached and marks you inactive on the server
   status
   rcon [--for UUID] [--ignore-bypass] "cmd" ["cmd" ...]     --for: only runs what that player could run themselves
   can UUID [--node NODE ...] [--command "cmd" ...] [--ignore-bypass]   exit code 0 = yes to everything, 3 = no, 5 = only as the player
@@ -894,6 +895,20 @@ class RemoteServer(Server):
     def color(self, color):
         self.call('POST', '/v1/color', {'color': color})
 
+    def detach(self):
+        code, data = self.request('POST', '/v1/detach')
+        if code == 200:
+            return
+        try:
+            error = json.loads(data).get('error')
+        except (ValueError, AttributeError):
+            error = None
+        if code == 404 and error == 'no such route':
+            return
+        if code in (401, 403, 429):
+            raise self._auth_error(code, error)
+        raise ConnectorError(f'connector error {code}: {error}')
+
     def _need_strict_for(self):
         """Older plugins silently ignore ignoreBypass and run a whole batch after a refusal."""
         if not self.status().get('strictFor'):
@@ -1757,6 +1772,8 @@ def main():
     at = sub.add_parser('attach')
     at.add_argument('--offline-mode-confirmed', action='store_true')
     at.add_argument('--from-now', action='store_true')
+    dt = sub.add_parser('detach')
+    dt.add_argument('--quiet', action='store_true')
     sub.add_parser('players')
     rc = sub.add_parser('rcon')
     rc.add_argument('--for', dest='player')
@@ -1870,6 +1887,18 @@ def main():
             except (OSError, EOFError) as e:
                 raise SystemExit(f'not attached, the server could not be reached: {e}') from None
             print('attached, and said so in chat')
+        elif a.command == 'detach':
+            if not a.quiet:
+                try:
+                    sv.say(f'{sv.agent()} is now detached from this server.')
+                except (OSError, EOFError, ConnectorError):
+                    pass
+            if isinstance(sv, RemoteServer):
+                try:
+                    sv.detach()
+                except (OSError, EOFError) as e:
+                    raise SystemExit(f'could not tell the server we detached: {e}') from None
+            print('detached')
         elif a.command == 'rcon':
             if a.player is None:
                 if a.ignore_bypass:

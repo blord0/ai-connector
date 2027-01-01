@@ -19,4 +19,4 @@
 
 ## Detaching
 
-Stop the listener, create `stop-autoop` / `stop-backup` in the state folder (`~/.claude/mc-attach/<name>/`, or `$MC_ATTACH_HOME/<name>/`) to end those jobs, and stop the server (`stop`) only if asked. Check that no `mc.py` processes remain, and leave other java processes (IDE, Gradle) alone. Finish with what is still running and what is unfinished.
+Stop the listener, run `detach` (pass `--quiet` if you already announced detaching in chat), create `stop-autoop` / `stop-backup` in the state folder (`~/.claude/mc-attach/<name>/`, or `$MC_ATTACH_HOME/<name>/`) to end those jobs, and stop the server (`stop`) only if asked. Check that no `mc.py` processes remain, and leave other java processes (IDE, Gradle) alone. Finish with what is still running and what is unfinished.
