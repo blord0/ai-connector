@@ -10,6 +10,7 @@ Usage: python -I mc.py <name> <command> [args]      (python3 on Linux/macOS)
   rcon [--for UUID] [--ignore-bypass] "cmd" ["cmd" ...]     --for: only runs what that player could run themselves
   can UUID [--node NODE ...] [--command "cmd" ...] [--ignore-bypass]   exit code 0 = yes to everything, 3 = no, 5 = only as the player
   say "text" [--to PLAYER]   prints "sent", or NOT SENT and exit code 1
+  broadcast "text" [--to AGENT]   tell other attached AIs important info (elevated remote only)
   block X Y Z [X2 Y2 Z2]      what block is there (overworld, as of a save it makes first); a box gives counts
   discord "text"
   players                     who is online, with their UUIDs (remote only)
@@ -892,6 +893,26 @@ class RemoteServer(Server):
             raise self._auth_error(code, error)
         raise ConnectorError(f'connector error {code}: {error}')
 
+    def broadcast(self, text, to=None):
+        body = {'text': text}
+        if to:
+            body['to'] = to
+        code, data = self.request('POST', '/v1/broadcast', body)
+        if code == 200:
+            try:
+                return json.loads(data)
+            except ValueError:
+                raise ConnectorError(f'bad answer from the server (HTTP {code})') from None
+        try:
+            error = json.loads(data).get('error')
+        except (ValueError, AttributeError):
+            error = None
+        if code == 404 and error == 'no such route':
+            raise ConnectorError('the AI Connector plugin on the server is too old for broadcast: update it')
+        if code in (401, 403, 429):
+            raise self._auth_error(code, error)
+        raise ConnectorError(f'connector error {code}: {error}')
+
     def color(self, color):
         self.call('POST', '/v1/color', {'color': color})
 
@@ -1511,11 +1532,24 @@ def watch_remote(server):
         after, session = r['last'], r['session']
         found = [(time.strftime('%H:%M:%S', time.localtime(e['time'] / 1000)), e['player'], e['text'], e.get('bypass') is True, e['uuid'])
                  for e in events if e['type'] == 'chat' and e.get('to') == server.agent()]
+        broadcasts = [
+            (
+                time.strftime('%H:%M:%S', time.localtime(e['time'] / 1000)),
+                ''.join(c if c.isprintable() else '?' for c in (e.get('from') or '')),
+                ''.join(c if c.isprintable() else '?' for c in (e.get('text') or '')),
+            )
+            for e in events
+            if e['type'] == 'broadcast'
+            and e.get('from') != server.agent()
+            and (e.get('to') is None or e.get('to') == server.agent())
+        ]
         # chat the player did not type: only the plugin can tell, and it sends no text for it
         forced = sorted({(e['uuid'], ''.join(c if c.isprintable() else '?' for c in e['player']))
                          for e in events if e['type'] == 'forced' and e.get('to') == server.agent()})
         for uuid, name in forced:
             print(f'WARNING: a command or plugin made <{name}> {uuid} send a message to you. They did not type it, so it was ignored.', flush=True)
+        for ts, sender, text in broadcasts:
+            print(f'{ts} [BROADCAST from {sender}] {text}', flush=True)
         if found:
             report(server, found)
         state = (after, session, off)
@@ -1527,7 +1561,7 @@ def watch_remote(server):
             print('WARNING: the server is shutting down. It has to be started again on its own machine.', flush=True)
         if found and not stopping:
             acknowledge(server, found)
-        if found or forced or stopping:
+        if found or forced or broadcasts or stopping:
             return
     print('TIMEOUT no messages' + (' (server not reachable)' if down else ''), flush=True)
 
@@ -1791,6 +1825,9 @@ def main():
     s = sub.add_parser('say')
     s.add_argument('text')
     s.add_argument('--to', default='@a')
+    bc = sub.add_parser('broadcast')
+    bc.add_argument('text')
+    bc.add_argument('--to')
     sub.add_parser('color').add_argument('color', help='gold, "#rrggbb" or "#rrggbb-#rrggbb" (with quotes), remote servers only')
     sub.add_parser('discord').add_argument('text')
     w = sub.add_parser('watch')
@@ -1959,6 +1996,19 @@ def main():
             if reply and reply.strip():
                 sys.exit(f'NOT SENT: {reply.strip()}')       # tellraw is silent when it works
             print('sent')
+        elif a.command == 'broadcast':
+            if not isinstance(sv, RemoteServer):
+                raise SystemExit('broadcast only works through the AI Connector plugin')
+            if not a.text.strip():
+                raise SystemExit('broadcast text cannot be empty')
+            res = sv.broadcast(a.text, to=a.to)
+            recipients = res.get('recipients') or []
+            if recipients:
+                print('broadcast sent to:', ', '.join(recipients))
+            elif a.to:
+                print(f'broadcast sent ({a.to} is not currently active)')
+            else:
+                print('broadcast sent (no other active agents right now)')
         elif a.command == 'color':
             if not isinstance(sv, RemoteServer):
                 raise SystemExit('only remote servers have name colors')

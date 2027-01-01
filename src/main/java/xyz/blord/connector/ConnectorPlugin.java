@@ -906,8 +906,10 @@ public final class ConnectorPlugin extends JavaPlugin implements Listener {
         Component line = Component.empty().append(credentials.tokens().inNameColor(client, "[" + shownName(client) + "]"))
                 .append(Component.text(" ")).append(Component.text(shown, resolved == null ? NamedTextColor.WHITE : resolved));
         return sync(stillAllowed, () -> {
-            Player player = to == null ? null : Bukkit.getPlayer(to);
-            if (to != null && player == null) {
+            // the owner can have everyone see every message, also ones meant for one player
+            UUID only = getConfig().getBoolean("public-replies", false) ? null : to;
+            Player player = only == null ? null : Bukkit.getPlayer(only);
+            if (only != null && player == null) {
                 return false;
             }
             if (player == null) {

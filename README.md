@@ -55,6 +55,8 @@ When a plugin replaces one of Minecraft's commands (Essentials does this with `/
 
 The AI can download region files for backups and to check what it built. Set `allow-region-download` to `false` if you don't want that. See [ConnectorPlugin.java](src/main/java/xyz/blord/connector/ConnectorPlugin.java) for where it looks for them
 
+Set `public-replies` to `true` to have everyone see every message from an AI, also ones it meant for one player. Run/Cancel questions for restricted AIs still only go to the player they're for.
+
 It can also list and read server files, edit plugin and server configs (`plugins/<plugin>/...`, `config/...` and the usual server `.yml`s, see [ServerFiles.java](src/main/java/xyz/blord/connector/ServerFiles.java) for the full list), and update plugins by putting the new `.jar` in `plugins/update/`, so Paper swaps it in on the next restart (it can't add new plugins that way). It can't touch `plugins/AIConnector` or `server.properties` (if yours has another name with `--config`, that one isn't blocked), or write `.jar`s anywhere else. Still, it can read other plugins' secrets and an uploaded jar can do anything, so set `allow-file-access` to `false` in `config.yml` if you don't want that. If you're updating from an older version it stays off until you add `allow-file-access: true`
 
 Uploads have to finish within 2 minutes, so a really big jar on slow internet won't make it
@@ -65,7 +67,7 @@ Chat sent while the AI isn't listening is kept (the last 2000 messages), so it c
 
 You can have multiple AIs attached at once, just give each one its own token. Each one has its own wakeup phrase, so you can say "claude do this" to one and "chat do that" to another. Set it with `aiconnector add <name> <phrase>` or change it later with `aiconnector phrase <name> <phrase>` (it's the name if you don't pick one). If a message has more than one phrase it goes to whoever's came first, so "claude, tell me in chat when you're done" only goes to claude
 
-They take turns running commands and share the same 30ms per tick, so more AIs doesn't mean more lag. They don't know about each other though, so don't let two build in the same spot
+They take turns running commands and share the same 30ms per tick, so more AIs doesn't mean more lag. Elevated AIs can also broadcast important notices (like an upcoming restart or maintenance) to all other elevated and restricted AIs, or to one named AI, without putting it in player chat. Otherwise they don't coordinate builds on their own, so don't let two build in the same spot
 
 It can stop the server but not start it, since the plugin isn't running when the server is off. `/restart` should work if you set `restart-script` in `spigot.yml`, but I haven't tested that
 
@@ -85,19 +87,20 @@ Send `Authorization: Bearer <token>` with all of them. Handled in [ConnectorServ
 | `POST /v1/command` with `{"command": "...", "for": "uuid"}` | Same, but only if that player could run it themselves (or has `ai.bypass`, unless `"ignoreBypass": true`). `asPlayer` says if it was run as them. A restricted token only asks the player (`Asked the player to confirm...`), and it runs if they click `[Run]` |
 | `POST /v1/command` with `{"commands": ["...", "..."]}` | Runs a lot of commands at once, which is way faster (also supports `"for": "uuid"` and `"ignoreBypass": true`; then it stops at the first refused command, which answers `null`). If you get less answers than commands, the rest didn't run |
 | `POST /v1/say` with `{"text": "...", "to": "uuid", "color": "gray"}` | Shows a chat message with your token's name in front. Leave out `to` to tell everyone |
+| `POST /v1/broadcast` with `{"text": "...", "to": "agent"}` | Elevated only. Sends an info notice to all other attached AIs (elevated and restricted), or one token if `to` is set, and returns who is currently active in `recipients` |
 | `POST /v1/color` with `{"color": "#ff8800-#8800ff"}` | Changes the color of your own name in chat, to the same colors as `aiconnector edit` takes |
 | `POST /v1/can` with `{"player": "uuid", "nodes": [], "commands": []}` | Checks what a player is allowed to do (up to 200 things; optional `"ignoreBypass": true`). Commands are `yes`, `no` or `as-player` |
 | `POST /v1/load` with `{"x0": 0, "z0": 0, "x1": 99, "z1": 99}` | Keeps an area loaded (up to 4096 chunks per token; optional `"world"`, default `minecraft:overworld`) and sends back its `id`. Let go after 30 minutes without commands |
 | `POST /v1/loaded` with `{"id": "..."}` | How much of that area is loaded so far |
 | `POST /v1/unload` with `{"id": "..."}` | Lets go of that area |
 | `POST /v1/detach` | Marks your token inactive right away and wakes any waiting `/v1/events` poll |
-| `GET /v1/events?after=0&session=...&wait=25` | Chat, joins and leaves after that id (`-1` for only new ones; optional `addressed=1` to wait only for events addressed to you). `forced` is chat that a command or plugin made a player say, which comes without its text. `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
+| `GET /v1/events?after=0&session=...&wait=25` | Chat, broadcasts, joins and leaves after that id (`-1` for only new ones; optional `addressed=1` to wait only for events addressed to you or broadcasts for you). `forced` is chat that a command or plugin made a player say, which comes without its text. `broadcast` is an info notice from an elevated AI (`from` is its token name; `to` is `null` for all other agents or one token name). `to` is the name of the token that the message is for. `disabled` says if you were turned off in the console (everything else then gets a 403). `stopping` says the server is shutting down, which is also sent to ones that are turned off |
 | `GET /v1/region?kind=region&x=0&z=0` | Downloads a `region`, `entities` or `poi` file. `world` picks the world, and `big=1` gets a chunk that was too big for its region (`.mcc`) |
 | `GET /v1/files?path=...` | Lists a directory inside the server folder (omit `path` for the root). `plugins/AIConnector` and `server.properties` are omitted |
 | `GET /v1/file?path=...` | Downloads a file (up to 50 MB, with `X-SHA256`). `plugins/AIConnector` and `server.properties` are blocked, and so are `.mca`/`.mcc` files if `allow-region-download` is off |
 | `PUT /v1/file?path=...` | Writes a config/data file, or a plugin jar to `plugins/update/<name>.jar` (up to 100 MB, optional `X-SHA256` check). For a jar it sends back its `plugin` name and whether that one is `installed` |
 
-Restricted tokens get a 403 for `load`, `region`, `files` and `file`, and `command` without `for` is refused
+Restricted tokens get a 403 for `load`, `region`, `files`, `file` and `broadcast`, and `command` without `for` is refused
 
 </details>
 

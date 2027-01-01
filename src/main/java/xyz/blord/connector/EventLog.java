@@ -12,9 +12,12 @@ import java.util.stream.Stream;
 
 /** Keeps the last events so a client that reconnects does not miss chat. */
 final class EventLog {
-    /** To is the token name of the one a chat message is for, or null. */
+    /**
+     * To is the token name of the one a message is for, or null (for broadcasts, null means all other agents).
+     * From is the token name of the agent that sent a broadcast, or null for player events.
+     */
     record Event(long id, long time, String type, String player, String uuid, String text, boolean bypass,
-                 String to) {
+                 String to, String from) {
     }
 
     /** lostChat is the id of the newest chat message that had to be thrown away, or 0. */
@@ -38,8 +41,16 @@ final class EventLog {
     private boolean closed;
 
     synchronized void add(String type, String player, String uuid, String text, boolean bypass, String to) {
-        ArrayDeque<Event> list = type.equals("chat") ? chat : other;
-        list.addLast(new Event(++lastId, System.currentTimeMillis(), type, player, uuid, text, bypass, to));
+        add(type, player, uuid, text, bypass, to, null);
+    }
+
+    synchronized void addBroadcast(String from, String text, String to) {
+        add("broadcast", "", "", text, false, to, from);
+    }
+
+    private void add(String type, String player, String uuid, String text, boolean bypass, String to, String from) {
+        ArrayDeque<Event> list = type.equals("chat") || type.equals("broadcast") ? chat : other;
+        list.addLast(new Event(++lastId, System.currentTimeMillis(), type, player, uuid, text, bypass, to, from));
         if (list.size() > MAX_EVENTS) {
             Event dropped = list.removeFirst();
             if (list == chat) {
@@ -71,9 +82,16 @@ final class EventLog {
         return new Batch(list, Math.max(start, lastId), lostChat);
     }
 
+    private static boolean forClient(Event e, String client) {
+        if (e.type().equals("broadcast")) {
+            return !client.equals(e.from()) && (e.to() == null || client.equals(e.to()));
+        }
+        return client.equals(e.to());
+    }
+
     private boolean hasAddressedAfter(long start, String client) {
         return !visible(client, Stream.concat(chat.stream(), other.stream())
-                .filter(e -> e.id() > start && client.equals(e.to())).toList()).isEmpty();
+                .filter(e -> e.id() > start && forClient(e, client)).toList()).isEmpty();
     }
 
     /** Wakes any waiting listeners. */
@@ -118,7 +136,10 @@ final class EventLog {
     /** Leaves out what the client may not get. */
     synchronized List<Event> visible(String client, List<Event> list) {
         List<Hidden> ranges = hidden.getOrDefault(client, List.of());
-        return list.stream().filter(e -> ranges.stream().noneMatch(h -> e.id() > h.from() && e.id() <= h.to())).toList();
+        return list.stream()
+                .filter(e -> !e.type().equals("broadcast") || forClient(e, client))
+                .filter(e -> ranges.stream().noneMatch(h -> e.id() > h.from() && e.id() <= h.to()))
+                .toList();
     }
 
     /** True once the server is shutting down. */

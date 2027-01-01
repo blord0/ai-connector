@@ -224,9 +224,10 @@ final class ConnectorServer {
             fail(exchange, client, 403, "you were turned off in the server console");
             return;
         }
-        // a normal player cannot read the server's files or keep chunks loaded
+        // a normal player cannot read the server's files, keep chunks loaded, or broadcast to other agents
         if (credentials.tokens().restricted(client) && (route.equals("POST /v1/load") || route.equals("GET /v1/region")
-                || route.startsWith("GET /v1/file") || route.equals("PUT /v1/file"))) {
+                || route.startsWith("GET /v1/file") || route.equals("PUT /v1/file")
+                || route.equals("POST /v1/broadcast"))) {
             fail(exchange, client, 403, "a restricted agent can't do that, the server owner can change it with: aiconnector edit "
                     + client + " mode elevated");
             return;
@@ -235,6 +236,7 @@ final class ConnectorServer {
             case "GET /v1/status" -> reply(exchange, 200, plugin.status(client, still(exchange, client)));
             case "POST /v1/command" -> command(exchange, client);
             case "POST /v1/say" -> say(exchange, client);
+            case "POST /v1/broadcast" -> broadcast(exchange, client);
             case "POST /v1/color" -> color(exchange, client);
             case "POST /v1/can" -> can(exchange, client);
             case "POST /v1/load" -> load(exchange, client);
@@ -441,6 +443,61 @@ final class ConnectorServer {
         } else {
             error(exchange, 404, "that player is not online");
         }
+    }
+
+    /** Sends an info notice from an elevated agent to all other agents, or one named agent. */
+    private void broadcast(HttpExchange exchange, String client) throws Exception {
+        JsonObject json = body(exchange);
+        if (json == null) {
+            return;
+        }
+        String raw = text(json, "text");
+        if (raw.isEmpty() || raw.length() > MAX_MESSAGE) {
+            throw new IllegalArgumentException("bad text");
+        }
+        String message = raw.replaceAll("[\\p{Cntrl}\\u0080-\\u009f\\u2028\\u2029]", " ").strip();
+        if (message.isEmpty()) {
+            throw new IllegalArgumentException("bad text");
+        }
+        String to = json.has("to") && !json.get("to").isJsonNull() ? text(json, "to") : null;
+        if (to != null) {
+            if (to.isEmpty()) {
+                throw new IllegalArgumentException("bad to");
+            }
+            if (to.equals(client)) {
+                error(exchange, 400, "cannot broadcast to yourself");
+                return;
+            }
+            if (!credentials.tokens().exists(to)) {
+                error(exchange, 404, "no such agent");
+                return;
+            }
+            if (disabled.contains(to)) {
+                error(exchange, 409, "that agent is turned off in the server console");
+                return;
+            }
+        }
+        if (events.closed()) {
+            error(exchange, 503, "the server is stopping");
+            return;
+        }
+        if (!still(exchange, client).getAsBoolean()) {
+            throw new CancellationException();
+        }
+        if (credentials.tokens().restricted(client)) {
+            fail(exchange, client, 403, "a restricted agent can't do that, the server owner can change it with: aiconnector edit "
+                    + client + " mode elevated");
+            return;
+        }
+        events.addBroadcast(client, message, to);
+        List<String> recipients = to != null
+                ? (isActive(to) ? List.of(to) : List.of())
+                : credentials.tokens().names().stream()
+                        .filter(name -> !name.equals(client) && isActive(name))
+                        .sorted().toList();
+        plugin.getSLF4JLogger().info("{} ({}) broadcast to {}: {}",
+                client, address(exchange), to == null ? "all agents" : to, message);
+        reply(exchange, 200, Map.of("sent", true, "recipients", recipients));
     }
 
     /** Changes the color of the name of whoever asks, never that of another token. */

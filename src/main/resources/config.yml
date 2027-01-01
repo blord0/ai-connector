@@ -8,6 +8,9 @@ public-host: ""
 # Only these IP addresses may connect. Empty = any address (the token is still needed).
 allowed-ips: []
 
+# Show every message from a client to everyone, also ones it meant for one player.
+public-replies: false
+
 # Let clients download region, entities and poi files (used for backups and checking builds).
 allow-region-download: true
 
